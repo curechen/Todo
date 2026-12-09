@@ -1,6 +1,6 @@
 # 小陈待办 · 多设备账户同步技术方案
 
-> 版本：v0.3（草案，待评审）  
+> 版本：v0.4（草案，待评审）  
 > 日期：2026-12-09  
 > 对应 App：v0.5.1  
 > 范围：账户体系 + 多设备数据同步 + 实时更新；本文只做设计，不改代码
@@ -9,6 +9,7 @@
 
 - **v0.2**：后端从 Supabase 改为国内服务器自建；登录从邮箱 OTP 改为账户名 + 密码；删除改为字段级 tombstone + 7 天垃圾箱；补充「删除 vs 完成」合并语义。
 - **v0.3**：后端确定为 **Java 21 + Spring Boot 3 + MySQL 8**；补齐 MySQL 方言适配、seq 提交顺序、软删除唯一约束处理。
+- **v0.4**：数据访问确定为 **MyBatis（原生 Mapper + XML）**；补充 CAS 影响行数、JSON 列、批量 change log、`FOR UPDATE` 等落地要点。
 
 ---
 
@@ -413,7 +414,7 @@ create table sync_ops (
 - `seq` 是**每用户独立**的递增号，所以主键是 `(user_id, seq)`，不是全局自增。
 - `types.parent_key` 是生成列，用来替代 PostgreSQL 的 `coalesce(parent_id,'')` 唯一索引。
 - `sync_changes` 的主键 `(user_id, seq)` 就是拉取索引：`WHERE user_id=? AND seq>? ORDER BY seq LIMIT ?`。
-- `payload` 用 `json` 列，写入时传合法 JSON 字符串即可（JdbcTemplate 直接 setString）。
+- `payload` 用 `json` 列，MyBatis 里按 `String` 或 `JsonTypeHandler` 写入均可（MySQL 会把合法 JSON 字符串转成 `json`）。
 - MySQL 没有部分索引；垃圾箱查询用 `(user_id, deleted_at)` 普通索引，活跃查询用 `(user_id, deleted_at, completed_at, due_at)`。
 
 `payload` 存变更后的**完整行快照**；删除时也存整行（含 `completed_at`），但服务端只更新 tombstone 字段，见 7.2。
@@ -880,11 +881,11 @@ UI 建议在「我的」页显示“已同步 / 同步中 / 离线 / N 条待上
 
 ---
 
-## 10. 后端与部署（Java / Spring / MySQL）
+## 10. 后端与部署（Java / Spring / MySQL / MyBatis）
 
 ### 10.1 结论：可行
 
-Spring Boot + MySQL + WebSocket 完全能承载这套同步协议，是主流组合。真正需要改的是**数据库方言**和**并发/索引细节**，同步协议本身不变。
+Spring Boot + MyBatis + MySQL + WebSocket 完全能承载这套同步协议。真正需要改的是**数据库方言**和**并发/索引细节**，同步协议本身不变。
 
 ### 10.2 技术选型
 
@@ -892,7 +893,7 @@ Spring Boot + MySQL + WebSocket 完全能承载这套同步协议，是主流组
 |---|---|---|
 | JDK | Java 21 LTS | Spring Boot 3.3+ 要求 17+ |
 | 框架 | Spring Boot 3.3.x | Web MVC + Security + WebSocket |
-| 数据访问 | JdbcTemplate + 手写 SQL（推荐）或 MyBatis | 同步是显式 SQL + CAS，不适合 JPA 脏检查 |
+| 数据访问 | **MyBatis 3.5 + mybatis-spring-boot-starter 3.0.x** | Mapper 接口 + XML，SQL 完全可控 |
 | 数据库 | MySQL 8.0.36+ / 8.4 LTS | 需要生成列、CTE、`utf8mb4` |
 | 迁移 | Flyway | `V1__init.sql` 起 |
 | 认证 | Spring Security + jjwt 0.12 | 无状态 JWT Filter |
@@ -903,9 +904,151 @@ Spring Boot + MySQL + WebSocket 完全能承载这套同步协议，是主流组
 | 可观测 | Actuator + Micrometer | 健康检查、指标 |
 | 部署 | Docker Compose（app + mysql + caddy） | 单机足够 |
 
-**为什么不用 JPA**：`push` 需要「按 revision 做 CAS 更新 + 逐字段 HLC 比较 + 同一事务写 change log」，用 `UPDATE ... WHERE revision = ?` 判断影响行数最直接；JPA 的实体缓存和自动 flush 反而容易踩坑。
+**为什么用 MyBatis 而不是 JPA**
 
-### 10.3 MySQL 适配要点
+- 同步核心是「按 revision 做 CAS、逐字段比较 HLC、同一事务写 change log」，本质是手写 SQL；MyBatis 让 SQL 和结果映射都在明面上。
+- JPA 的实体缓存、脏检查、自动 flush 在「先查再改再写日志」的流程里容易产生意外更新。
+- MyBatis 的 `UPDATE ... WHERE revision = ?` 直接返回影响行数，CAS 判断不需要额外查询。
+
+**要不要 MyBatis-Plus**
+
+- 推荐先用**原生 MyBatis**：本项目只有 6 张表、Mapper 方法不到 30 个，手写更清楚。
+- MyBatis-Plus 的 `BaseMapper` / `QueryWrapper` 能省简单 CRUD，但 `push` 的 CAS、批量 change log、`FOR UPDATE` 仍要手写 XML；混用两套风格反而乱。
+- 后续表变多，再引入 MyBatis-Plus 只做简单 CRUD。
+
+### 10.3 MyBatis 落地要点
+
+**1. 基础配置**
+
+```yaml
+mybatis:
+  mapper-locations: classpath:mapper/*.xml
+  type-handlers-package: com.curechen.todo.common.mybatis
+  configuration:
+    map-underscore-to-camel-case: true
+    default-fetch-size: 100
+    default-statement-timeout: 30
+```
+
+- `@MapperScan("com.curechen.todo.**.mapper")`
+- 所有参数用 `#{}`，禁止 `${}` 拼用户输入；动态表名/排序字段只能走白名单。
+
+**2. CAS 更新（push 的核心）**
+
+```xml
+<update id="updateTodoWithRevision">
+  update todos
+     set name = #{name},
+         type_id = #{typeId},
+         priority = #{priority},
+         due_at = #{dueAt},
+         detail = #{detail},
+         completed_at = #{completedAt},
+         deleted_at = #{deletedAt},
+         delete_batch_id = #{deleteBatchId},
+         revision = revision + 1,
+         content_hlc = #{contentHlc},
+         completed_hlc = #{completedHlc},
+         deleted_hlc = #{deletedHlc},
+         updated_hlc = #{updatedHlc},
+         updated_by = #{updatedBy},
+         updated_at = #{updatedAt}
+   where user_id = #{userId}
+     and id = #{id}
+     and revision = #{baseRevision}
+</update>
+```
+
+```java
+int updated = todoMapper.updateTodoWithRevision(row);
+if (updated == 0) {
+    // revision 不匹配或行不存在 → 查当前行，返回 conflict
+}
+```
+
+**3. 影响行数必须看「匹配行」而不是「变更行」**
+
+MySQL Connector/J 默认 `useAffectedRows=false`，返回的是**匹配行数**（相当于带了 `CLIENT_FOUND_ROWS`），这正是 CAS 需要的。
+
+如果把连接参数改成 `useAffectedRows=true`，一次更新写入的值与原值完全相同时会返回 0，被误判成冲突。**不要改这个参数**，或在 JDBC URL 显式写 `useAffectedRows=false`。
+
+**4. JSON 列**
+
+`payload` 是 `json` 列，两种写法：
+
+- 简单（推荐 v1）：Java 侧用 `String`，写入前 Jackson 序列化；读取时 `rs.getString()` 拿 JSON 文本，需要时再反序列化。
+- 类型安全：自定义 `JsonTypeHandler extends BaseTypeHandler<Map<String,Object>>`，在 `resultMap` 和 `#{}` 上指定 `typeHandler`。
+
+**5. 批量写入 change log**
+
+```xml
+<insert id="insertChanges">
+  insert into sync_changes
+    (user_id, seq, entity, entity_id, op, revision, payload, device_id, changed_at)
+  values
+  <foreach collection="list" item="c" separator=",">
+    (#{c.userId}, #{c.seq}, #{c.entity}, #{c.entityId}, #{c.op},
+     #{c.revision}, #{c.payload}, #{c.deviceId}, #{c.changedAt})
+  </foreach>
+</insert>
+```
+
+单批 ≤ 50 条，不需要 `allowMultiQueries`，也不会顶到 `max_allowed_packet`。
+
+**6. 行锁与 seq 分配**
+
+```xml
+<select id="lockSyncState" resultType="long" flushCache="true" useCache="false">
+  select last_seq
+    from user_sync_state
+   where user_id = #{userId}
+     for update
+</select>
+```
+
+- 必须在 `@Transactional` 方法内调用，否则方法返回锁就释放。
+- 注册时就插入 `user_sync_state(user_id, 0)`，避免 push 时行不存在。
+- 一级缓存会缓存查询结果，`flushCache="true"` + `useCache="false"` 避免拿到旧值。
+
+**7. 快照分页用 keyset，不用 OFFSET**
+
+```xml
+<select id="pageTodos" resultMap="TodoMap">
+  select * from todos
+   where user_id = #{userId}
+     and id &gt; #{afterId}
+   order by id
+   limit #{limit}
+</select>
+```
+
+- `OFFSET` 在几千条以后明显变慢；keyset 稳定在毫秒级。
+- types / todos 各自独立游标，客户端按实体合并。
+
+**8. 事务边界**
+
+- `SyncService.push()` 标 `@Transactional(rollbackFor = Exception.class)`。
+- 同类内部方法互相调用不走 Spring 代理，`@Transactional` 会失效；事务方法拆到独立 Bean，或注入自身代理。
+- 只读查询加 `@Transactional(readOnly = true)`。
+
+**9. 动态 SQL 的边界**
+
+- `push` 是整行写入，**不要**用 `<if test="name != null">` 拼「只更新非空字段」：同步语义要求整行落库，动态拼条件会造成「没传就保留旧值」的歧义。
+- 真正需要动态 SQL 的筛选/搜索在本项目里由客户端完成，服务端不需要。
+
+**10. 常见坑**
+
+| 问题 | 现象 | 处理 |
+|---|---|---|
+| `${}` 拼接 | SQL 注入 | 一律 `#{}` |
+| 驼峰映射未开 | 字段全 null | `map-underscore-to-camel-case: true` |
+| `@Transactional` 自调用 | 回滚不生效 | 拆 Bean / 注入代理 |
+| `useAffectedRows=true` | CAS 误判冲突 | 保持默认 false |
+| `<foreach>` 过大 | 慢 SQL / 包过大 | 单批 ≤ 50 |
+| `FOR UPDATE` 不在事务里 | 锁无效 | 放在 `@Transactional` 内 |
+| 一级缓存 | 读到旧数据 | `flushCache` / 缩短 SqlSession 生命周期 |
+
+### 10.4 MySQL 适配要点
 
 | 原设计（PostgreSQL） | MySQL 方案 | 注意 |
 |---|---|---|
@@ -915,28 +1058,33 @@ Spring Boot + MySQL + WebSocket 完全能承载这套同步协议，是主流组
 | 部分唯一索引 | **删除时改名** + 应用层校验 | MySQL 没有部分唯一索引，必须处理 |
 | `generated always as identity` | 自建 `user_sync_state.last_seq` | 保证提交顺序，见 6.6 |
 | `coalesce(parent_id,'')` 唯一索引 | 生成列 `parent_key`（stored） | MySQL 8.0 支持 |
-| `RETURNING` | 客户端生成 ID + `GeneratedKeyHolder` | ID 本来就在客户端生成 |
+| `RETURNING` | 客户端生成 ID | ID 本来就在客户端生成 |
 | `interval '7 days'` | `DATE_SUB(NOW(3), INTERVAL 7 DAY)` 或毫秒比较 | 无影响 |
 
-### 10.4 目录结构
+### 10.5 目录结构
 
 ```
 server/
   pom.xml
   src/main/java/com/curechen/todo/
     TodoSyncApplication.java
-    config/    SecurityConfig, WebSocketConfig, JacksonConfig
+    config/    SecurityConfig, WebSocketConfig, MyBatisConfig
     auth/      AuthController, AuthService, JwtService, PasswordService
-    sync/      SyncController, SyncService, ChangeLogRepository, SeqAllocator
+               mapper/UserMapper.java, RefreshTokenMapper.java
+    sync/      SyncController, SyncService, SeqAllocator
+               mapper/TypeMapper.java, TodoMapper.java,
+                      ChangeLogMapper.java, SyncStateMapper.java
     ws/        SyncWebSocketHandler, WsSessionRegistry
     trash/     TrashService, TrashCleanupJob
     common/    ApiException, GlobalExceptionHandler, Hlc, Ids
   src/main/resources/
     application.yml
+    mapper/    UserMapper.xml, TypeMapper.xml, TodoMapper.xml,
+               ChangeLogMapper.xml, SyncStateMapper.xml
     db/migration/V1__init.sql
 ```
 
-### 10.5 部署拓扑
+### 10.6 部署拓扑
 
 ```
 Internet
@@ -950,7 +1098,7 @@ Caddy / Nginx ──► Spring Boot (app :8080) ──► MySQL 8
 - 每日 `mysqldump --single-transaction` 到对象存储，保留 14 天。
 - 密钥走环境变量：`JWT_SECRET`、`MYSQL_PASSWORD`。
 
-### 10.6 接口
+### 10.7 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -964,11 +1112,11 @@ Caddy / Nginx ──► Spring Boot (app :8080) ──► MySQL 8
 | GET | `/devices` | 设备列表 |
 | WS | `/ws?token=` | 变更信号 |
 
-### 10.7 成本与学习曲线
+### 10.8 成本与学习曲线
 
 - 2C4G 单机可支撑早期用户；MySQL 同机部署。
-- 对前端工程师：Spring Security + JWT + 事务隔离是本项目的主要学习点；建议先跑通「注册/登录 + push/pull」，再加 WebSocket。
-- 相比 Node 方案，Java 版 P1 大约多 2–3 天（工程搭建、Security 配置、Flyway、调试）。
+- 对前端工程师：MyBatis XML、Spring Security、事务边界是主要学习点；建议先跑通「注册/登录 + push/pull」，再加 WebSocket。
+- 相比 JdbcTemplate，MyBatis 多一层 XML 与结果映射，P1 大约多 1 天；换来的是 SQL 可读性和后续维护性。
 
 ---
 
@@ -992,7 +1140,7 @@ src/stores/sync.ts
 src/app/account/     # 登录、注册、账户、设备、同步状态
 src/app/trash.tsx    # 垃圾箱
 
-server/              # Spring Boot，结构见 10.4
+server/              # Spring Boot，结构见 10.5
 ```
 
 ### 11.2 需要改的现有模块
@@ -1127,6 +1275,9 @@ server/              # Spring Boot，结构见 10.4
 | MySQL 无部分唯一索引 | 垃圾箱类型挡住新建 | 删除时改写 name + 恢复时还原 |
 | MySQL seq 乱序提交 | 客户端漏拉 | `user_sync_state` 行锁，提交顺序 = seq 顺序 |
 | Spring Security 配置错误 | 接口裸奔或全部 401 | 集成测试覆盖「无 token / 过期 / 越权」 |
+| MyBatis `${}` 拼接 | SQL 注入 | 一律 `#{}`，动态字段白名单 |
+| `useAffectedRows=true` | CAS 误判冲突 | 保持 Connector/J 默认 false |
+| `@Transactional` 自调用 | 回滚失效 | 事务方法拆独立 Bean / 注入代理 |
 | 自建认证被撞库 | 账户被盗 | BCrypt + 限流 + 失败锁定 + 强密码规则 |
 | 本地闹钟无法实时撤销 | 过期提醒 | v1 说明最终一致；Phase 2 FCM |
 | 多账户/游客迁移复杂 | 数据串/丢失 | 单活跃账户；新账户导入；已有账户不自动合并 |
@@ -1225,7 +1376,9 @@ sequenceDiagram
 
 - [ ] `server/pom.xml` + Spring Boot 骨架 + Docker Compose + Flyway
 - [ ] `server/auth`：注册/登录/刷新/登出、BCrypt、JWT Filter、限流
-- [ ] `server/sync`：push / changes / snapshot、事务、幂等、seq 分配
+- [ ] `server/mapper`：User / RefreshToken / Type / Todo / ChangeLog / SyncState 的接口 + XML
+- [ ] `server/sync`：push / changes / snapshot、CAS、批量 change log、seq 分配
+- [ ] `server/config`：MyBatis 驼峰映射、TypeHandler、`@MapperScan`
 - [ ] `server/ws`：Spring WebSocket Handler、鉴权、断线
 - [ ] `server/jobs`：7 天垃圾箱清理、purge 记录
 - [ ] `src/sync/clock.ts` HLC + 单元测试
