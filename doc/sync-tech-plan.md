@@ -1,30 +1,45 @@
 # 小陈待办 · 多设备账户同步技术方案
 
-> 版本：v0.1（草案，待评审）  
-> 日期：2026-10-25  
+> 版本：v0.2（草案，待评审）  
+> 日期：2026-12-09  
 > 对应 App：v0.5.1  
 > 范围：账户体系 + 多设备数据同步 + 实时更新；本文只做设计，不改代码
+
+**v0.2 变更**
+
+- 后端从 Supabase 改为**国内服务器自建**（Node.js + PostgreSQL + WebSocket）。
+- 登录从邮箱 OTP 改为**账户名 + 密码**，账户数据入库，密码只存哈希。
+- 删除改为**字段级 tombstone + 7 天垃圾箱**，可恢复；与「完成」互不覆盖。
+- 补充「删除 vs 完成」的跨设备合并语义与测试用例。
 
 ---
 
 ## 0. 结论先行
 
-推荐采用 **local-first + 服务端权威变更日志** 的方案：
+采用 **local-first + 服务端权威变更日志** 的方案：
 
-- **账户**：Supabase Auth，MVP 使用邮箱一次性验证码（邮箱 OTP），后续可加密码 / Google。
-- **本地**：每个账户一个独立 SQLite 数据库，保持现有离线可用和即时操作体验；所有写操作先落本地。
-- **服务端**：Supabase PostgreSQL + RLS + Realtime；`sync_changes` 作为唯一增量源，客户端按 `seq` 游标拉取。
-- **同步**：本地 outbox 推送 + 服务端 revision 乐观并发 + HLC 最后写入胜出（LWW）+ 非重叠字段三方合并。
-- **删除**：改为软删除 / tombstone，保留 30 天；类型子树删除与撤销使用 `delete_batch_id`。
-- **实时**：App 前台通过 Supabase Realtime 订阅；启动、回前台、网络恢复、手动操作后立即补拉；后台只做尽力而为的周期同步。
-- **通知**：仍是设备本地 Notifee 通知；同步后自动重排。**数据实时同步不等于另一台离线设备的本地闹钟能被实时撤销**，强一致需要后续接入 FCM / 服务端通知。
-- **多账户**：v1 单设备只允许一个“活跃账户”同步和发通知；切换账户时取消旧账户通知、打开对应数据库。
+- **后端**：国内服务器自建（Node.js + Fastify/NestJS + PostgreSQL + WebSocket），不用 Supabase / Firebase。
+- **账户**：自建账户体系，账户名 + 密码；密码只存 Argon2id 哈希；JWT access token（15 分钟）+ 旋转 refresh token（30 天）。
+- **本地**：每个账户一个独立 SQLite 数据库，离线可用、操作即时生效；所有写操作先落本地。
+- **服务端**：PostgreSQL；`sync_changes` 是唯一增量源，客户端按自增 `seq` 游标拉取。
+- **同步**：本地 outbox 推送 + 服务端 revision 乐观并发 + HLC 最后写入胜出 + 非重叠字段三方合并。
+- **删除**：字段级 tombstone（`deleted_at`），进入「垃圾箱」保留 **7 天**，可恢复；7 天后硬删除。类型子树用 `delete_batch_id` 整批进出垃圾箱。
+- **删除 vs 完成**：删除只控制可见性，完成只写 `completed_at`，两者互不覆盖。删除优先展示、完成记录保留；从垃圾箱恢复后直接进入「已完成」。
+- **实时**：App 前台 WebSocket 订阅；启动、回前台、网络恢复、本地写后立即补拉；后台尽力而为。
+- **通知**：仍是设备本地 Notifee；同步后自动重排。**数据实时同步 ≠ 另一台离线设备的本地闹钟能被实时撤销**，强一致需要后续 FCM / 服务端通知。
+- **多账户**：v1 单设备只允许一个活跃账户；切换账户时取消旧账户通知、打开对应数据库。
 
-**开工前需要先拍板的三件事：**
+### 已确认决策（2026-12-09）
 
-1. 后端部署区域：Supabase Cloud（新加坡）还是自托管香港/国内云？后者影响中国大陆网络可用性。
-2. 邮箱 OTP 是否可接受？是否要同时支持密码 / Google。
-3. 游客数据迁移策略：新账户是否自动导入本机数据；已有账户是否只允许“使用云端”，暂不自动合并。
+1. 后端部署在**国内服务器**。
+2. 登录采用**账户名 + 密码**，账户数据入库。
+3. 删除进**垃圾箱保留 7 天**；删除与完成互不覆盖，删除优先、完成保留。
+
+### 仍待确认
+
+1. 游客数据迁移策略（见 4.5 与 17）：新账户是否自动导入本机数据。
+2. 是否需要邮箱/手机号用于找回密码（v1 可先不做自助重置）。
+3. v1 是否接受跨设备通知的最终一致（不做 FCM）。
 
 ---
 
@@ -35,11 +50,13 @@
 - 数据按账户隔离保存，登录后任何设备看到同一份数据。
 - 本地操作即时生效，不等待网络；联网后自动推送。
 - 多设备在线时，修改在秒级内出现在其他设备（前台）。
-- 离线修改可恢复同步；删除、完成、撤销、类型调整都能跨设备传播。
+- 离线修改可恢复同步；删除、完成、恢复、类型调整都能跨设备传播。
+- **删除与完成互不覆盖**：删除优先展示、完成记录保留，结果与设备在线/离线顺序无关。
+- 删除的待办进入垃圾箱，**7 天内可恢复**，恢复后状态（含完成状态）保持。
 - 冲突不阻塞使用、不丢关键数据、结果确定可解释。
 - 保留现有游客/本地数据，不因上线账户体系丢数据。
 - 通知在同步后正确重排；权限、精确闹钟、汇总时间继续可用。
-- 服务端有 RLS，任何账户无法读写他人数据。
+- 服务端按账户隔离，任何账户无法读写他人数据。
 
 ### 1.2 非目标（v1 不做）
 
@@ -50,6 +67,7 @@
 - 服务端推送通知 / FCM 唤醒（作为 Phase 2 可选项）。
 - 多账户同时在线、同时收通知。
 - 完整的 CRDT 富文本合并。
+- 短信/邮件自助找回密码（v1 先不做）。
 
 ### 1.3 验收标准
 
@@ -57,9 +75,11 @@
 - 设备 A 离线修改，恢复网络后自动同步，不需要手动点保存。
 - 同一 todo 在两台设备同时改不同字段，两个字段都保留。
 - 同时改同一字段，结果按 HLC 确定，不出现半条记录或 SQLite 损坏。
-- 删除/撤销/类型删除/类型恢复在另一端可复现。
+- A 删除、B 完成同一 todo：两端列表都不显示，垃圾箱显示「已完成」，恢复后进「已完成」。
+- 删除/恢复/类型删除/类型恢复在另一端可复现。
+- 垃圾箱只保留 7 天，过期自动清理；恢复后通知重新排程。
 - 退出登录后，另一账户无法看到上一账户缓存数据。
-- 设备 B 同步到“todo 已完成”后，本地到期通知被取消（B 在线/回前台后）。
+- 设备 B 同步到「todo 已完成」后，本地到期通知被取消（B 在线/回前台后）。
 - 已有本机数据首次登录新账户时可导入，且不重复出现预置类型。
 
 ---
@@ -74,13 +94,13 @@
 | 主键 | `newId()`，`expo-crypto.randomUUID()` | 可直接用于多设备创建，避免 ID 冲突 |
 | 预置类型 | 固定 ID：`preset-company`、`preset-self`、`preset-reading`、`preset-fitness` | 跨账户会重复；服务端必须用 `(user_id, id)` 复合主键 |
 | 时间 | `created_at` / `updated_at` 为毫秒整数 | 需要新增 HLC / revision / server 时间 |
-| 删除 | 硬删除；删除前取快照，撤销时 `INSERT OR REPLACE` | 多设备无法感知删除；需改软删除 + tombstone |
+| 删除 | 硬删除；删除前取快照，撤销时 `INSERT OR REPLACE` | 多设备无法感知删除；需改软删除 + 7 天垃圾箱 |
 | 类型删除 | 删除子树 + 子树下所有 todo，快照恢复 | 要改成 batch 软删除 + 批量恢复 |
 | 设置 | `settings(key,value)`，无时间/版本 | 需区分账户级设置与设备级设置 |
 | 通知 | Notifee 本地触发；`due:<todoId>` / `summary:<日期>` | 多账户要加账户维度；同步后要重排 |
 | 数据刷新 | `useDataVersion.bump()` 驱动页面和通知 reconcile | 同步应用远端变更后统一 bump 即可 |
-| 账户 | 无 | 需要新增 Auth、账户态、切换、迁移 |
-| 网络 | 无网络层 | 需要 Supabase client、NetInfo、重试 |
+| 账户 | 无 | 需要新增账户体系（注册/登录/JWT）、账户态、切换、迁移 |
+| 网络 | 无网络层 | 需要 HTTP/WS 客户端、NetInfo、重试 |
 
 ### 2.2 当前数据模型
 
@@ -107,21 +127,21 @@ settings(key, value)
 │  UI / Zustand / Expo Router                                                  │
 │        │ 本地读写（立即生效）                                                 │
 │  Repository / MutationService                                                │
-│        ├── SQLite（types/todos/settings + sync_meta/outbox/shadow）           │
-│        └── useDataVersion.bump() ──► 通知 reconcile                          │
+│        ├── SQLite（types/todos/settings + sync_meta/outbox/shadow）          │
+│        └── useDataVersion.bump() ──► 通知 reconcile                         │
 │                                                                              │
-│  SyncEngine（单飞、串行、可重试）                                               │
-│    ├── push：outbox → Supabase RPC                                           │
-│    ├── pull：sync_changes(seq > cursor) → 本地事务                           │
-│    └── Realtime：订阅 sync_changes(user_id) → 触发 debounce pull            │
+│  SyncEngine（单飞、串行、可重试）                                              │
+│    ├── push：outbox → POST /sync/push                                        │
+│    ├── pull：GET /sync/changes?after_seq= → 本地事务                          │
+│    └── WebSocket：收到「有变更」信号 → debounce pull                          │
 └───────────────────────────────┬──────────────────────────────────────────────┘
                                 │ HTTPS / WSS
 ┌───────────────────────────────▼──────────────────────────────────────────────┐
-│ Supabase                                                                     │
-│  Auth（邮箱 OTP）                                                             │
-│  PostgreSQL（RLS：user_id = auth.uid()）                                     │
-│    types / todos / settings / devices / sync_changes / sync_ops             │
-│  Realtime（postgres_changes on sync_changes）                                │
+│ 自建后端（Node.js + Fastify）                                                 │
+│  Auth（账户名 + 密码，JWT + refresh token）                                   │
+│  PostgreSQL（应用层按 user_id 隔离）                                          │
+│    users / devices / types / todos / settings / sync_changes / sync_ops      │
+│  WebSocket（只推「有新变更」信号）                                             │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -133,7 +153,7 @@ settings(key, value)
 | Local DB | 账户数据 + 同步元数据；所有写操作在本地事务中完成 |
 | MutationService | 业务写 + 写 outbox + 生成 HLC；统一入口 |
 | SyncEngine | push / pull / 冲突处理 / 游标 / 重试；同一账户单飞 |
-| RealtimeClient | 订阅变更、重连、断线补拉；只做“有变化”的信号，不直接信 payload |
+| WsClient | 订阅变更、重连、断线补拉；只接收「有变化」信号，不直接信 payload |
 | NotificationBridge | 同步/本地写后 `reconcileNotifications()`；账户切换时取消旧通知 |
 
 ### 3.2 关键原则
@@ -148,14 +168,54 @@ settings(key, value)
 
 ## 4. 账户、设备与数据隔离
 
-### 4.1 登录方式
+### 4.1 账户与登录方式
 
-MVP：
+**注册**：账户名（3–24 字符，唯一，大小写不敏感）+ 密码（8–64 字符）+ 可选邮箱（用于后续找回）。
+**登录**：账户名 + 密码，服务端用 Argon2id 校验。
+**会话**：JWT access token（15 分钟）+ refresh token（30 天，每次刷新旋转，服务端只存哈希）。
+**存储**：token 存 `expo-secure-store`；密码永不落本地、永不打印。
+**风控**：单账户连续失败 5 次锁定 15 分钟；按 IP + 账户双维度限流；注册限流。
 
-- 邮箱 OTP（Supabase `signInWithOtp` + `verifyOtp`），无需密码、无需 Deep Link 回调，Android 体验简单。
-- 后续可加邮箱+密码、Google；Apple 登录在 Android 上暂不需要。
-- 会话 JWT + refresh token 存 `expo-secure-store`，不写 AsyncStorage 明文。
-- Supabase client 配置 `autoRefreshToken`、`detectSessionInUrl: false`，AppState 回前台时刷新。
+服务端账户表：
+
+```sql
+create table users (
+  id uuid primary key default gen_random_uuid(),
+  username text not null,
+  username_lower text generated always as (lower(username)) stored,
+  password_hash text not null,            -- Argon2id，含 salt
+  email text,
+  email_lower text generated always as (lower(email)) stored,
+  status text not null default 'active',  -- active | disabled
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  last_login_at timestamptz,
+  password_changed_at timestamptz
+);
+
+create unique index users_username_uq on users(username_lower);
+create unique index users_email_uq on users(email_lower) where email is not null;
+
+create table refresh_tokens (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references users(id) on delete cascade,
+  token_hash text not null,               -- sha256(refresh token)
+  device_id uuid,
+  expires_at timestamptz not null,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now()
+);
+create index refresh_tokens_user_idx on refresh_tokens(user_id);
+```
+
+**密码存储**
+
+- Argon2id（memory 64 MB、iterations 3、parallelism 1）；内存受限环境可用 bcrypt cost 12。
+- 只存哈希 + salt，不存明文、不做可逆加密。
+- 改密码后吊销该账户全部 refresh token（当前设备可重新登录）。
+- v1 不做自助找回密码；需要时由管理员重置，或后续接邮箱验证码。
+
+**为什么本地不存密码**：只存 token；token 泄露可吊销，密码泄露不可逆。
 
 ### 4.2 每账户一个 SQLite 数据库
 
@@ -175,7 +235,7 @@ MVP：
 - 首次启动生成 `device_id` UUID，存 SecureStore。
 - 登录后向 `devices` 表注册/更新：设备名、平台、App 版本、最后在线时间。
 - outbox 每条操作带 `device_id`，用于：
-  - 忽略自己产生的 Realtime 回推；
+  - 忽略自己产生的 WebSocket 回推；
   - 设备列表；
   - 冲突排查和审计。
 - v1 不做“远程踢下线”，只做设备列表展示。
@@ -220,7 +280,7 @@ v1 建议：
 
 ### 4.6 服务端预置类型
 
-- 新账户由服务端 `initialize_account` RPC 初始化：4 个预置类型 + 默认设置。
+- 新账户由服务端在注册事务里初始化：4 个预置类型 + 默认设置。
 - 新设备登录不再本地 `seedDatabase`，先拉取远端数据。
 - 游客库仍由本地 `seedDatabase` 初始化。
 - 预置 ID 继续使用 `preset-*`，服务端用复合主键 `(user_id, id)`，跨账户不冲突。
@@ -231,21 +291,16 @@ v1 建议：
 
 ### 5.1 服务端表
 
-> 所有业务表都带 `user_id`，复合主键 `(user_id, id)`；时间统一 `timestamptz`。
+> PostgreSQL 16；业务表都带 `user_id`，主键 `(user_id, id)`；时间统一 `timestamptz`。
 
 ```sql
--- 账户资料
-create table profiles (
-  user_id uuid primary key references auth.users(id) on delete cascade,
-  display_name text,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
-);
+-- 账户（见 4.1）
+create table users (...);
 
 -- 设备
 create table devices (
   id uuid primary key,
-  user_id uuid not null references auth.users(id) on delete cascade,
+  user_id uuid not null references users(id) on delete cascade,
   name text not null,
   platform text not null default 'android',
   app_version text,
@@ -253,10 +308,11 @@ create table devices (
   created_at timestamptz not null default now(),
   revoked_at timestamptz
 );
+create index devices_user_idx on devices(user_id);
 
 -- 类型
 create table types (
-  user_id uuid not null references auth.users(id) on delete cascade,
+  user_id uuid not null references users(id) on delete cascade,
   id text not null,
   parent_id text,
   name text not null,
@@ -267,7 +323,9 @@ create table types (
   deleted_at timestamptz,
   delete_batch_id uuid,
   revision bigint not null default 0,
-  updated_hlc text not null,
+  content_hlc text not null,
+  deleted_hlc text,
+  updated_hlc text not null,       -- max(content_hlc, deleted_hlc)
   updated_by uuid not null,
   primary key (user_id, id),
   foreign key (user_id, parent_id) references types(user_id, id)
@@ -275,10 +333,11 @@ create table types (
 
 create unique index types_parent_name_uq
   on types(user_id, coalesce(parent_id, ''), name) where deleted_at is null;
+create index types_trash_idx on types(user_id, deleted_at) where deleted_at is not null;
 
 -- 待办
 create table todos (
-  user_id uuid not null references auth.users(id) on delete cascade,
+  user_id uuid not null references users(id) on delete cascade,
   id text not null,
   name text not null,
   type_id text not null,
@@ -291,15 +350,22 @@ create table todos (
   deleted_at timestamptz,
   delete_batch_id uuid,
   revision bigint not null default 0,
-  updated_hlc text not null,
+  content_hlc text not null,       -- name/type/priority/due/detail
+  completed_hlc text,              -- completed_at
+  deleted_hlc text,                -- deleted_at
+  updated_hlc text not null,       -- max(三者)，排序/展示用
   updated_by uuid not null,
   primary key (user_id, id),
   foreign key (user_id, type_id) references types(user_id, id)
 );
 
+create index todos_active_idx
+  on todos(user_id, completed_at, due_at) where deleted_at is null;
+create index todos_trash_idx on todos(user_id, deleted_at) where deleted_at is not null;
+
 -- 账户级设置（设备级设置不同步）
 create table settings (
-  user_id uuid not null references auth.users(id) on delete cascade,
+  user_id uuid not null references users(id) on delete cascade,
   key text not null,
   value text not null,
   updated_at timestamptz not null,
@@ -312,49 +378,37 @@ create table settings (
 -- 变更日志：客户端增量的唯一来源
 create table sync_changes (
   seq bigint generated always as identity primary key,
-  user_id uuid not null references auth.users(id) on delete cascade,
+  user_id uuid not null references users(id) on delete cascade,
   entity text not null check (entity in ('type','todo','setting')),
   entity_id text not null,
-  op text not null check (op in ('upsert','delete','restore')),
+  op text not null check (op in ('upsert','delete','restore','purge')),
   revision bigint not null,
   payload jsonb not null,
   device_id uuid,
   changed_at timestamptz not null default now()
 );
-
 create index sync_changes_user_seq_idx on sync_changes(user_id, seq);
 
 -- 幂等：同一个 op_id 只应用一次
 create table sync_ops (
-  user_id uuid not null references auth.users(id) on delete cascade,
+  user_id uuid not null references users(id) on delete cascade,
   op_id uuid not null,
   applied_at timestamptz not null default now(),
   primary key (user_id, op_id)
 );
 ```
 
-`payload` 存变更后的**完整行快照**，删除时保留 tombstone；这样客户端不需要重新查服务端。
+`payload` 存变更后的**完整行快照**；删除时也存整行（含 `completed_at`），但服务端只更新 tombstone 字段，见 7.2。
 
-### 5.2 服务端 RLS
+### 5.2 服务端鉴权与数据隔离
 
-```sql
-alter table types enable row level security;
-alter table todos enable row level security;
-alter table settings enable row level security;
-alter table sync_changes enable row level security;
--- profiles / devices 同样
+隔离由应用层保证（不依赖数据库 RLS）：
 
-create policy "own rows" on todos
-  for select using (auth.uid() = user_id);
-
-create policy "own changes" on sync_changes
-  for select using (auth.uid() = user_id);
-```
-
-- 业务表**不开放客户端直接 insert/update/delete**；所有写入走 `push_changes` RPC（`security definer`，内部强制 `auth.uid()`）。
-- `sync_changes` 只允许 select；插入由 RPC / trigger 完成。
-- `sync_ops` 只由 RPC 写。
-- service role key 永远不进 App。
+- 所有 HTTP / WebSocket 请求先校验 JWT，从 token 取 `user_id`，**绝不信任客户端传入的 user_id**。
+- 所有 SQL 必须带 `user_id = $currentUser`；仓储层统一封装，禁止裸拼。
+- WebSocket 按 `user_id` 分组，服务端校验订阅者身份。
+- 数据库账号最小权限：应用账号只能 CRUD 业务表，不能 DDL。
+- 越权用例进自动化测试：A 的 token 读写 B 的 id 必须 404。
 
 ### 5.3 本地数据库变更
 
@@ -364,12 +418,17 @@ create policy "own changes" on sync_changes
 alter table types add column deleted_at integer;
 alter table types add column delete_batch_id text;
 alter table types add column revision integer not null default 0;
+alter table types add column content_hlc text not null default '';
+alter table types add column deleted_hlc text;
 alter table types add column updated_hlc text not null default '';
 alter table types add column updated_by text not null default '';
 
 alter table todos add column deleted_at integer;
 alter table todos add column delete_batch_id text;
 alter table todos add column revision integer not null default 0;
+alter table todos add column content_hlc text not null default '';
+alter table todos add column completed_hlc text;
+alter table todos add column deleted_hlc text;
 alter table todos add column updated_hlc text not null default '';
 alter table todos add column updated_by text not null default '';
 
@@ -410,32 +469,104 @@ create table sync_shadow (
 );
 ```
 
-`sync_meta` 记录：
+`sync_meta` 记录：`account_id`、`device_id`、`last_seq`、`last_sync_at`、`last_error`、`full_resync_required`、`seeded`。
 
-- `account_id`
-- `device_id`
-- `last_seq`
-- `last_sync_at`
-- `last_error`
-- `full_resync_required`
-- `seeded`
+### 5.4 删除、完成与垃圾箱
 
-### 5.4 软删除与撤销
+**核心原则：删除控制可见性，完成控制状态，两者是独立字段。**
 
-- 所有查询默认加 `deleted_at IS NULL`；索引可改为部分索引。
-- 删除 todo：`deleted_at = now`，写 tombstone outbox；撤销：`deleted_at = null`，写 restore。
-- 删除类型子树：一个事务里给 type 子树 + 其 todos 打同一个 `delete_batch_id`；撤销按 batch 恢复。
-- 服务端提供 `delete_type_subtree` / `restore_delete_batch` RPC；整个 batch 原子处理，写多条 change log。
-- 保留 30 天；之后清理 tombstone。长期离线客户端走全量重建。
-- 改名冲突（类型恢复时同名）：客户端沿用现有「已恢复」后缀逻辑；服务端唯一索引冲突返回 `name_conflict`，客户端重试改名后的版本。
+| 字段 | 语义 | 谁写 |
+|---|---|---|
+| `deleted_at` | 是否在垃圾箱 | 删除 / 恢复 / 过期清理 |
+| `delete_batch_id` | 同一次删除的范围（类型子树） | 删除类型子树 |
+| `completed_at` | 是否完成 | 完成 / 取消完成 |
+| `content_hlc` | 内容字段（名称/类型/优先级/截止/详情）版本 | 编辑内容 |
+| `completed_hlc` | 完成状态版本 | 完成 / 取消完成 |
+| `deleted_hlc` | 删除状态版本 | 删除 / 恢复 |
+| `updated_hlc` | 三者最大值，排序/展示用 | 每次写 |
 
-### 5.5 设置的作用域
+**删除 todo**
+
+1. 只写 `deleted_at = now`、新 HLC；**不整行覆盖**。
+2. 写 outbox `op = delete`，payload 为整行快照（含 `completed_at`）。
+3. 本地列表立即消失、垃圾箱出现；取消该 todo 的到期通知。
+
+**完成 todo**
+
+1. 只写 `completed_at`、`updated_at`、新 HLC。
+2. 即使已在垃圾箱也允许写入，保留「删除前完成」的事实。
+3. 写 outbox `op = upsert`。
+
+**恢复 todo**
+
+1. `deleted_at = null`，保留 `completed_at`；HLC 更新。
+2. `completed_at` 非空 → 回「已完成」；否则回「待完成」。
+3. 若有未来 due 且未完成 → 重新排程通知。
+
+**过期清理**
+
+- 每天 03:00（服务端时区）硬删除 `deleted_at < now() - interval '7 days'`，写 `op = purge`。
+- 客户端本地也按 7 天清理；下次同步以服务端为准。
+- `sync_changes` 保留 **30 天**，比垃圾箱长，离线 8–30 天的设备仍能拉到 delete/purge。
+
+**删除 vs 完成：两台设备的最终结果**
+
+| A | B | 最终状态 | 用户看到 |
+|---|---|---|---|
+| 删除（离线） | 完成（在线） | `deleted_at` + `completed_at` | 两端列表都不显示；垃圾箱显示「已完成」；恢复后进已完成 |
+| 完成（离线） | 删除（在线） | 同上 | 同上，与到达顺序无关 |
+| 删除 | 编辑 | 删除优先，编辑内容保留 | 垃圾箱恢复后是编辑后的内容 |
+| 删除 | 删除 | 幂等，保留最早 `deleted_at` | 垃圾箱一条 |
+| 恢复 | 删除 | 按 HLC，后发生效 | — |
+| 完成 | 取消完成 | 按 HLC，最后一次生效 | — |
+
+**为什么删除优先、完成保留**
+
+- 完成优先会复活用户明确删掉的内容，通常更难接受。
+- 单状态 LWW 让结果依赖「谁先到服务器」，离线删除很容易被在线完成覆盖，不可解释。
+- 字段分离后两个操作都幂等、可合并，最终状态与到达顺序无关。
+
+**类型子树删除**
+
+- 一个事务内给子树 types + 其 todos 打同一 `delete_batch_id`、`deleted_at = now`。
+- 垃圾箱显示为一条「类型：自我提升（含 12 条待办）」，整批恢复。
+- 恢复时父类型不存在 → 挂根；同名冲突 → 沿用「已恢复」后缀。
+- 子树的 7 天从最晚 `deleted_at` 算；清理时整批一起删。
+
+### 5.5 垃圾箱（Trash）
+
+**入口**：「我的」页 →「垃圾箱（N）」；设置页也放一条。
+
+**列表**
+
+- 按 `deleted_at` 倒序；类型子树折叠成一条 batch。
+- 每项显示：名称、原类型、完成状态、删除时间、「剩余 X 天」。
+- 空态：「垃圾箱是空的」「删除的待办会保留 7 天」。
+
+**操作**
+
+- 恢复单条 / 恢复整批；恢复后回到原列表（已完成/待完成）。
+- 立即永久删除（二次确认）。
+- 不支持在垃圾箱内编辑；需要编辑先恢复。
+
+**提醒**
+
+- 到期前 1 天在垃圾箱入口显示「有 N 条将在明天清除」。
+- 不做通知推送，避免打扰。
+
+**边界**
+
+- 类型被删后其 todo 也在同一 batch；恢复整批才一致。
+- 若类型在垃圾箱期间被另一设备恢复，单条 todo 恢复时若 `type_id` 不存在 → 拒绝并提示先恢复类型。
+- 垃圾箱不参与搜索、筛选、日历、通知。
+
+### 5.6 设置的作用域
 
 | key | 作用域 | 是否同步 |
 |---|---|---|
 | `reminders_enabled` | 账户 | 是 |
 | `daily_summary_time` | 账户 | 是 |
-| `sort_mode` | 账户 | 是（也可以选择设备级） |
+| `sort_mode` | 账户 | 是 |
 | `notification_prompted` | 设备 | 否 |
 | `seeded` | 本地 | 否 |
 | 筛选、搜索、高亮 | 内存 | 否 |
@@ -460,6 +591,7 @@ await withLocalMutation(async (tx) => {
 useDataVersion.getState().bump();
 ```
 
+- 删除只写 `deleted_at` / `delete_batch_id`，不整行覆盖，避免冲掉其他设备并发写入的 `completed_at`。
 - UI 成功与否只看 SQLite 事务，不等服务端。
 - `useDataVersion` 继续承担页面刷新和通知重排。
 - 通知重排不依赖网络；同步完成后再触发一次。
@@ -468,7 +600,7 @@ useDataVersion.getState().bump();
 
 - 同一账户一个 SyncEngine，单飞；所有入口合并为一次 `sync()`。
 - 从 `sync_outbox` 按 `created_at, op_id` 取最多 50 条。
-- 调 `push_changes(p_device_id, p_ops)`；每批一个事务。
+- 调 `POST /sync/push`（body：`{ device_id, ops[] }`）；每批一个事务。
 - 结果：
   - `applied`：更新本地 revision / server 时间，删除 outbox，更新 shadow。
   - `conflict`：拿到服务端当前行，做三方合并，生成新 op（新 base），再次提交；最多 3 次。
@@ -478,21 +610,21 @@ useDataVersion.getState().bump();
 
 ### 6.3 Pull
 
-- 用本地 `last_seq` 调 `pull_changes(after_seq, limit=200)`。
+- 用本地 `last_seq` 调 `GET /sync/changes?after_seq=<seq>&limit=200`。
 - 返回 `changes[] + next_seq + has_more`；客户端逐条在本地事务中应用：
-  - 无本地 pending → 直接 upsert / 删除。
+  - 无本地 pending → 直接 upsert / delete / restore / purge。
   - 有本地 pending → 不覆盖，标记冲突，进入 merge；待 push 完成后再拉一次。
   - 来自本机 `device_id` 的变更可跳过（已本地应用）。
 - 更新 `sync_shadow`、`last_seq`；整个批次结束后只 bump 一次、通知 reconcile 一次。
-- 若服务端返回 `full_resync_required`（游标超出日志保留期）→ 全量重建。
+- 若服务端返回 `full_resync_required`（游标超出 30 天日志保留期）→ 全量重建。
 
-### 6.4 Realtime
+### 6.4 WebSocket
 
-- 登录后订阅：`postgres_changes` on `sync_changes`，filter `user_id=eq.<uid>`。
-- 事件 payload 只当作“有新变更”的信号，**不直接应用**；debounce 150ms 后调 pull，保证顺序和游标一致。
-- 订阅状态：
-  - `SUBSCRIBED` → 立即 pull 一次。
-  - `CHANNEL_ERROR` / `TIMED_OUT` → 指数退避重连；失败降级为前台 30s 轮询。
+- 登录后连接 `wss://<host>/ws?token=<access_token>`；服务端按 `user_id` 分组。
+- 服务端只推「有新变更」信号（带最新 `seq`），**不推整行**；客户端 debounce 150ms 后 pull，保证顺序和游标一致。
+- 连接状态：
+  - `open` → 立即 pull 一次。
+  - `close` / `error` → 指数退避重连；连续失败降级为前台 30s 轮询。
 - 网络恢复、App 回前台、手动点击、push 成功后都触发一次 pull。
 - Android 后台 WebSocket 可能被挂起；实时性只在 App 存活/前台时保证。周期后台任务仅做补同步。
 
@@ -502,61 +634,66 @@ useDataVersion.getState().bump();
 
 - 本地游标早于 `sync_changes` 保留期（30 天）。
 - 检测到 shadow 与本地 revision 不一致且无法修复。
-- 用户手动“修复同步”。
+- 用户手动「修复同步」。
 
 流程：
 
 1. 先尝试推完所有 pending（冲突先合并或放弃）。
-2. 服务端 `get_snapshot()` 分页返回所有 live + tombstone 行及快照 `seq`。
+2. `GET /sync/snapshot` 分页返回所有 live + tombstone 行及快照 `seq`。
 3. 本地事务替换非 pending 行；本地存在但远端不存在且非 pending 的行删除。
 4. 写入快照 `seq`，再拉快照之后的增量。
 
 ### 6.6 接口草案
 
-```ts
-// 推送
-rpc('push_changes', {
-  p_device_id: string,
-  p_ops: Array<{
-    op_id: string;
-    entity: 'type' | 'todo' | 'setting';
-    entity_id: string;
-    op: 'upsert' | 'delete' | 'restore';
-    base_revision: number;
-    hlc: string;
-    payload: Record<string, unknown>; // 完整行
-    delete_batch_id?: string;
-  }>;
-});
-
-// 返回
+```http
+POST /sync/push
+Authorization: Bearer <access_token>
 {
-  results: Array<{
-    op_id: string;
-    status: 'applied' | 'conflict' | 'error';
-    revision?: number;
-    current?: Record<string, unknown>; // conflict 时返回服务端当前行
-    code?: 'name_conflict' | 'invalid_parent' | 'invalid_payload';
-  }>;
-  latest_seq: number;
+  "device_id": "uuid",
+  "ops": [{
+    "op_id": "uuid",
+    "entity": "type" | "todo" | "setting",
+    "entity_id": "string",
+    "op": "upsert" | "delete" | "restore",
+    "base_revision": 5,
+    "content_hlc": "0000018f0c9e2a10-0001-ab12cd34",
+    "completed_hlc": "0000018f0c9e2a11-0001-ab12cd34",   // 可空
+    "deleted_hlc": "0000018f0c9e2a12-0001-ab12cd34",     // 可空
+    "payload": { ...完整行... },
+    "delete_batch_id": "uuid?"
+  }]
 }
 
-// 拉取
-rpc('pull_changes', { p_after_seq: number, p_limit?: number });
-// => { changes: Change[], next_seq, has_more, full_resync_required }
-
-// 全量
-rpc('get_snapshot', { p_cursor?: number, p_limit?: number });
+200 OK
+{
+  "results": [{
+    "op_id": "uuid",
+    "status": "applied" | "conflict" | "error",
+    "revision": 6,
+    "current": { ...服务端当前行... },
+    "code": "name_conflict" | "invalid_parent" | "invalid_payload"
+  }],
+  "latest_seq": 10231
+}
 ```
 
-服务端 `push_changes` 内部：
+```http
+GET /sync/changes?after_seq=10200&limit=200
+=> { "changes": [...], "next_seq": 10231, "has_more": false, "full_resync_required": false }
 
-1. `auth.uid()` 取用户；校验 `p_device_id` 属于该用户。
+GET /sync/snapshot?cursor=0&limit=500
+=> { "rows": [...], "next_cursor": 500, "done": false, "snapshot_seq": 10231 }
+```
+
+服务端 `POST /sync/push` 内部：
+
+1. 从 JWT 取 `user_id`；校验 `device_id` 属于该用户。
 2. 对每条 op：
    - `sync_ops` 插入 `(user_id, op_id)`；冲突则说明重复，直接返回已应用结果。
    - 查当前行；若 `current.revision != base_revision` → 返回 `conflict` + current。
    - 校验 parent 不自环、type 属于同一用户、name 不冲突。
-   - 若 `hlc <= current.updated_hlc` → 返回 conflict/忽略，避免旧写入覆盖新写入。
+   - 逐字段比较：若某字段的 HLC <= 服务端对应字段 HLC → 该字段忽略，避免旧写入覆盖新写入；内容、完成、删除三者互不干扰。
+   - `delete` 只写 `deleted_at` / `delete_batch_id`；`upsert` 不主动清空 `deleted_at`；只有 `restore` 清空。
    - 更新行：`revision = current.revision + 1`、`updated_hlc`、`updated_by`。
    - 写 `sync_changes` 完整快照。
 3. 返回结果和最新 seq。
@@ -583,7 +720,7 @@ rpc('get_snapshot', { p_cursor?: number, p_limit?: number });
 
 ### 7.2 三方合并
 
-每个实体在本地 `sync_shadow` 保存“最后一次看到的服务端版本”。冲突时：
+每个实体在本地 `sync_shadow` 保存「最后一次看到的服务端版本」。冲突时：
 
 ```
 base   = shadow.payload
@@ -598,12 +735,20 @@ remote = push/sync 返回的服务端当前行
 | 只有 local 改了字段 | 保留 local |
 | 只有 remote 改了字段 | 采用 remote |
 | 两边都改成相同值 | 采用该值 |
-| 两边改成不同值 | 比较该实体/字段的 HLC，较大者胜出 |
-| local 删除、remote 编辑 | 删除优先（除非 remote 是 restore 且 HLC 更新） |
-| local 编辑、remote 删除 | 删除优先；若用户刚编辑，提示“该待办已在其他设备删除” |
+| 两边改成不同值 | 比较该字段 HLC，较大者胜出 |
+| **local 删除、remote 完成** | 两者都保留：`deleted_at` 与 `completed_at` 同时落库；列表隐藏，垃圾箱显示「已完成」 |
+| **local 完成、remote 删除** | 同上，与到达顺序无关 |
+| local 删除、remote 编辑 | 删除优先；编辑内容保留在 tombstone，恢复后可见 |
+| local 编辑、remote 删除 | 删除优先；提示「该待办已在其他设备删除」，编辑内容保留 |
+| local 删除、remote 恢复 | 比较 HLC：恢复更晚则恢复，删除更晚则仍删除 |
+| local 恢复、remote 删除 | 同上 |
 | 类型 parent 冲突 | HLC 胜出后校验不成环；成环则回退到根类型并提示 |
 | 排序冲突 | 整个 siblings 排序作为一次操作，HLC 胜出；不做逐项合并 |
 | 类型重名 | 服务端返回 `name_conflict`；客户端加后缀或提示用户改名 |
+
+**关键实现**：删除 op 的 payload 是整行快照，但服务端**只更新** `deleted_at` / `delete_batch_id` / `revision` / `updated_hlc`，其余字段保持服务端当前值。这样另一台设备并发写入的 `completed_at`、`name`、`detail` 不会被旧快照冲掉。
+
+**字段级 HLC**：`todos` 用 `content_hlc`（name/detail/priority/due/type）、`completed_hlc`（completed_at）、`deleted_hlc`（deleted_at）三个独立时间戳。合并时只比较对应字段的 HLC：删除与完成各用各的，永远不会互相判负；`updated_hlc` 只是三者最大值，用于排序和展示。
 
 ### 7.3 为什么不用纯 CRDT
 
@@ -626,7 +771,7 @@ remote = push/sync 返回的服务端当前行
 - App 启动、登录、切换账户。
 - 回到前台（AppState active）。
 - 网络从离线变在线（NetInfo）。
-- Realtime 收到变更（debounce 150ms）。
+- WebSocket 收到变更信号（debounce 150ms）。
 - 本地写成功后 100ms（合并批量）。
 - push 成功后。
 - 手动“立即同步”。
@@ -654,7 +799,7 @@ UI 建议在「我的」页显示“已同步 / 同步中 / 离线 / N 条待上
 
 ### 8.3 后台限制
 
-- Android 后台 WebSocket 不可靠；Supabase Realtime 仅保证 App 活跃时实时。
+- Android 后台 WebSocket 不可靠；自建 WebSocket 也只能保证 App 活跃/前台时实时。
 - 如需“另一台设备完成 todo，本机立刻取消闹钟”，必须：
   - FCM 数据推送唤醒 App，或
   - 改由服务端统一发通知。
@@ -674,6 +819,7 @@ UI 建议在「我的」页显示“已同步 / 同步中 / 离线 / N 条待上
 - 每次 pull/本地写后 bump 数据版本，现有 `NotificationBootstrap` 会 `reconcileNotifications()`。
 - 完成/删除/改 due 后，下一轮 reconcile 取消或重排。
 - 账户级设置 `reminders_enabled` / `daily_summary_time` 同步后重排。
+- 从垃圾箱恢复后：未完成且有未来 due → 重新排程；已完成 → 不排。
 - 设备级通知权限/精确闹钟状态不同步；换设备需重新授权。
 
 ### 9.3 多账户
@@ -706,33 +852,57 @@ UI 建议在「我的」页显示“已同步 / 同步中 / 离线 / N 条待上
 
 ---
 
-## 10. 后端选型与部署
+## 10. 后端与部署（国内自建）
 
-### 10.1 候选项
+### 10.1 技术选型
 
-| 方案 | 优点 | 缺点 | 适用 |
-|---|---|---|---|
-| Supabase（推荐） | Postgres + RLS + Auth + Realtime 一体；SQL 与当前 Drizzle 心智接近；可自托管 | 中国大陆直连不稳定；自托管运维成本 | 个人/小团队，快速 MVP |
-| Firebase | 离线/实时成熟；SDK 简单 | 非 SQL；国内不可用；厂商锁定 | 海外用户为主 |
-| 自建 NestJS/Go + Postgres + WebSocket | 完全可控；可部署国内；可做 FCM | 开发/运维量大；要自己做认证、RLS | 长期/国内合规 |
-| 腾讯云 CloudBase | 国内可用；认证/数据库/实时 | 文档型、规则与 SQL 不同；迁移成本 | 国内用户、接受厂商 |
+| 层 | 选择 | 理由 |
+|---|---|---|
+| 运行时 | Node.js 22 + TypeScript | 与 App 同语言，类型可共享 |
+| 框架 | Fastify（单人/轻量）或 NestJS（结构完整） | 本项目推荐 Fastify，模块少、启动快 |
+| 数据库 | PostgreSQL 16 | 事务、JSONB、部分索引、可靠 |
+| 实时 | 原生 WebSocket（ws） | 只推「有变更」信号，不引入第三方 |
+| 缓存/限流 | Redis（可选） | 登录限流、token 黑名单；v1 可先内存 |
+| 反向代理 | Caddy 或 Nginx | TLS、gzip、WebSocket upgrade |
+| 部署 | Docker Compose（api + postgres + redis + caddy） | 单机足够，后续可拆 |
+| 日志 | pino 结构化日志 | 便于检索，不打印敏感字段 |
 
-### 10.2 推荐
+### 10.2 部署拓扑
 
-**MVP 推荐 Supabase**，协议层不绑定 Supabase 细节：
+```
+Internet
+   │ HTTPS / WSS (443)
+   ▼
+Caddy / Nginx ──► API (Fastify :3000) ──► PostgreSQL
+                      │
+                      └──► Redis（可选）
+```
 
-- 本地开发：`supabase start` + migrations + seed。
-- 生产：优先 Supabase Cloud（新加坡）；若中国大陆网络是硬要求：
-  - 自托管 Supabase 到腾讯云/阿里云香港（无需 ICP，通常可直连）；或
-  - 仅把 Postgres + Auth + 自建 WebSocket 迁到国内云，RPC/change log 设计不变。
-- Realtime 只用于“有变更”的信号；即使换掉 Realtime，改为 15s 轮询也能工作（实时性下降）。
+- 域名 + 证书；大陆服务器需 ICP 备案，未备案可用香港节点。
+- 数据库与 Redis 不对公网开放，只允许内网访问。
+- 每日 `pg_dump` 到对象存储，保留 14 天。
+- 密钥（JWT secret、数据库密码）走环境变量，不进仓库。
 
-### 10.3 其他
+### 10.3 接口
 
-- 数据库迁移放 `supabase/migrations`，与 App 版本分开。
-- 备份：Supabase 自动备份；额外每日导出。
-- 观测：RPC 错误率、同步延迟、change log 增长、Realtime 连接数。
-- 成本：早期免费/Pro 足够；主要成本是 Auth MAU + 数据库/带宽。
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/auth/register` | 注册 |
+| POST | `/auth/login` | 登录，返回 access + refresh |
+| POST | `/auth/refresh` | 刷新，旋转 refresh |
+| POST | `/auth/logout` | 吊销当前 refresh |
+| GET | `/sync/changes?after_seq=&limit=` | 拉增量 |
+| POST | `/sync/push` | 推 outbox |
+| GET | `/sync/snapshot` | 全量重建 |
+| GET | `/devices` | 设备列表 |
+| WS | `/ws?token=` | 变更信号 |
+
+### 10.4 运维与成本
+
+- 2C4G 单机可支撑早期用户；Postgres 同机部署。
+- Caddy 自动续期证书；日志按天轮转。
+- 关键指标：5xx 比例、push 延迟、DB 连接数、磁盘、change log 增长。
+- 备份恢复每季度演练一次。
 
 ---
 
@@ -748,14 +918,24 @@ src/sync/
   outbox.ts          # 本地 outbox 读写
   shadow.ts          # shadow 读写
   engine.ts          # push/pull/状态机/重试
-  realtime.ts        # Supabase Realtime 订阅
+  realtime.ts        # WebSocket 订阅与重连
   merge.ts           # 三方合并
-  api.ts             # RPC 封装
+  api.ts             # HTTP / WS 客户端
 src/stores/account.ts
 src/stores/sync.ts
-src/app/account/   # 登录、账户、设备、同步状态
-supabase/migrations/
-  ...sql
+src/app/account/     # 登录、注册、账户、设备、同步状态
+src/app/trash.tsx    # 垃圾箱
+
+server/
+  src/
+    auth/            # 注册/登录/刷新/登出、Argon2id
+    sync/            # push / changes / snapshot
+    ws/              # WebSocket 订阅
+    db/              # 连接池、迁移、仓储
+    jobs/            # 7 天垃圾箱清理
+  migrations/
+  docker-compose.yml
+  .env.example
 ```
 
 ### 11.2 需要改的现有模块
@@ -775,11 +955,12 @@ supabase/migrations/
 | 所有 repository 调用方 | 基本不变（写路径封装在 repository/Service 内） |
 | 通知 scheduler | 账户维度 ID/data；仅活跃账户 |
 | `useTypeDeletion` / undo | 软删除 batch + restore；同步 |
-| 迁移 | schema v2：软删除、同步列、同步表 |
+| 新增 `app/trash.tsx` | 垃圾箱列表、剩余天数、恢复、永久删除 |
+| 迁移 | schema v2：软删除/垃圾箱、同步列、同步表 |
 
 ### 11.3 关键实现约束
 
-- **不要让 UI 直接调 Supabase**；只通过 SyncEngine。
+- **不要让 UI 直接调 HTTP/WS**；只通过 SyncEngine。
 - **不要在 SQLite trigger 里写 outbox**（事务/顺序难控）；在 repository 层显式写。
 - **同步应用远端变更必须在一个 SQLite 事务中**；避免 UI 看到半条数据。
 - **每个账户的 SyncEngine 单飞**；切换账户时取消旧任务。
@@ -791,15 +972,15 @@ supabase/migrations/
 
 ## 12. 安全与隐私
 
-- 所有业务表启用 RLS；客户端只拿 anon key，不使用 service role。
-- RPC 内部强制 `auth.uid()`，不信任客户端传入的 `user_id`。
-- JWT / refresh token 存 SecureStore；退出登录清除。
-- 本地 SQLite 默认不加密；v1 依赖系统沙箱 + 锁屏；如需要更高安全，后续评估 SQLCipher。
-- 账户删除：删除 `auth.users` 行级联业务数据；本地账户库删除；保留 30 天冷静期可选。
-- 数据导出：提供 JSON 导出（后续）。
-- 日志不打印待办正文、邮箱、token。
-- Realtime channel 只订阅自己的 `user_id`；服务端 RLS 兜底。
-- 防滥用：Supabase Auth 限流；RPC 限制单批 50 条 / 1MB；change log 保留 30 天。
+- 密码 Argon2id 哈希；登录限流 + 失败锁定；不记录明文密码。
+- access token 15 分钟；refresh token 旋转、服务端只存哈希；登出吊销。
+- 所有接口强制 JWT；SQL 一律带 `user_id`；越权用例进测试。
+- 全站 HTTPS / WSS；启用 HSTS；禁止明文 HTTP 回退。
+- 数据库不对公网暴露；应用账号最小权限。
+- 本地 SQLite 默认不加密；依赖系统沙箱 + 锁屏；如需要更高安全再评估 SQLCipher。
+- 账户注销：`users.status = 'disabled'`，30 天后硬删并级联业务数据。
+- 日志脱敏：不打印待办正文、密码、token、邮箱。
+- 防滥用：注册/登录限流；push 单批 50 条 / 1 MB；change log 30 天。
 
 ---
 
@@ -808,23 +989,24 @@ supabase/migrations/
 ### 13.1 本地迁移
 
 1. schema v2：新增同步列/表；现有数据 `revision=0`、`updated_hlc` 由 `updated_at` 生成。
-2. 硬删除逻辑改为软删除；旧数据没有 tombstone，历史已删数据无法恢复，符合预期。
-3. 当前库 `xiaochen-todo.db` 迁移为游客库 `xiaochen-todo-local.db`；账户库按需创建。
+2. 硬删除改为软删除（进垃圾箱）；历史已删数据没有 tombstone，无法恢复，符合预期。
+3. `xiaochen-todo.db` 迁移为游客库 `xiaochen-todo-local.db`；账户库按需创建。
 4. 预置类型：账户新库由服务端初始化；游客库本地 seed；不再对已有账户库无条件 seed。
 5. 通知 ID 兼容：升级时取消旧 `due:`/`summary:` 触发，按新账户格式重排。
+6. 新增垃圾箱页面与入口；旧数据 `deleted_at` 为空，不会误显示。
 
 ### 13.2 服务端迁移
 
-- `supabase/migrations` 按时间顺序；先建表/RLS/函数，再接客户端。
-- 新账户初始化函数；旧数据（无）无需回填。
-- 所有客户端版本都需要服务端兼容；旧版本 0.5.1 不登录不影响。
+- `server/migrations` 按序号执行；先建表/索引，再上接口。
+- 新账户初始化：4 个预置类型 + 默认设置，同一事务。
+- 客户端版本兼容：旧版 0.5.1 不登录不受影响。
 
 ### 13.3 发布顺序
 
-1. 发布“本地软删除 + 同步表 + 账户 UI 隐藏”的 0.6.0（同步开关关闭），验证无回归。
-2. 后端 + Auth 上线；内部账户测试。
-3. 开启同步 beta；先支持“新账户/游客数据导入”。
-4. 再接已有账户合并、FCM/后台优化。
+1. 0.6.0：本地软删除 + 垃圾箱 + 同步表 + 账户入口隐藏，验证无回归。
+2. 后端上线（注册/登录/同步接口），内部账户测试。
+3. 0.7.0：开启同步 beta，先支持「新账户 + 游客数据导入」。
+4. 0.8.0：WebSocket 实时、垃圾箱跨设备、已有账户合并（可选）。
 
 ---
 
@@ -832,14 +1014,14 @@ supabase/migrations/
 
 | 阶段 | 内容 | 估算（单人） |
 |---|---|---|
-| P0 本地基座 | schema v2、软删除、batch、outbox、shadow、HLC、通知兼容 | 4–5 天 |
-| P1 账户与后端 | Supabase 项目、Auth、表/RLS/RPC、账户库、登录 UI、游客迁移 | 5–7 天 |
-| P2 同步核心 | push/pull、游标、幂等、重试、三方合并、冲突 UI、全量重建 | 6–8 天 |
-| P3 实时与通知 | Realtime、网络/前后台、账户切换通知、设备列表 | 4–6 天 |
-| P4 硬化 | RLS/安全测试、双设备 e2e、性能、监控、文档 | 4–5 天 |
-| 合计 | | **23–31 个工作日** |
+| P0 本地基座 | schema v2、软删除/垃圾箱、batch、outbox、shadow、HLC、通知兼容 | 5–6 天 |
+| P1 后端与账户 | Node 服务、Postgres、注册/登录/JWT、push/changes/snapshot、账户库、登录 UI | 6–8 天 |
+| P2 同步核心 | 游标、幂等、重试、三方合并、删除/完成合并、冲突提示、全量重建 | 6–8 天 |
+| P3 实时与通知 | WebSocket、网络/前后台、多账户通知、设备列表 | 4–6 天 |
+| P4 垃圾箱与硬化 | 垃圾箱 UI、7 天清理任务、安全与越权测试、双设备 e2e、监控 | 5–6 天 |
+| 合计 | | **26–34 个工作日** |
 
-建议先做垂直切片：**登录 + todos push/pull + 手动同步 + 一个双设备场景**（约 5–7 天），跑通后再扩展 types/settings/实时。
+建议先做垂直切片：**注册登录 + todos push/pull + 删除/完成合并 + 手工同步 + 双设备跑通**（约 6–8 天），再扩展 types/settings/实时/垃圾箱 UI。
 
 ---
 
@@ -847,26 +1029,30 @@ supabase/migrations/
 
 ### 15.1 必测矩阵
 
-- 双设备/双模拟器：A 新建 → B 出现；B 修改 → A 出现。
+- 双设备：A 新建 → B 出现；B 修改 → A 出现。
 - 离线：A 离线改 10 条 → 恢复 → 全部上传且顺序正确。
 - 冲突：两边改不同字段 → 合并；两边改同一字段 → HLC 稳定。
-- 删除/撤销：A 删除 → B 消失；A 撤销 → B 恢复。
+- **删除 vs 完成**：A 离线删除、B 在线完成 → 两端隐藏、垃圾箱「已完成」、恢复进已完成；反向顺序结果相同。
+- **删除 vs 编辑**：删除优先，恢复后内容为编辑后的版本。
+- 删除/恢复：A 删除 → B 消失；A 恢复 → B 回来（含完成状态）。
+- 垃圾箱：7 天内可恢复；第 8 天自动消失；倒计时正确；类型子树整批恢复。
 - 类型：A 删除子树 → B 级联消失；恢复 → B 恢复；同名冲突。
-- 账户：A 账户 1 → 切账户 2 → 通知取消、数据不串；RLS 越权测试。
-- 认证：token 过期、刷新、断网登录、退出重登。
-- 实时：Realtime 断线重连、重复事件、乱序事件、游标跳变。
-- 全量重建：清空本地游标、超过保留期、强制修复。
-- 通知：完成/删除/改 due 后取消；汇总时间变更；账户切换。
+- 账户：A 账户 1 → 切账户 2 → 通知取消、数据不串；越权测试。
+- 认证：错误密码锁定、token 过期刷新、refresh 旋转、退出重登、并发登录。
+- 实时：WebSocket 断线重连、重复事件、乱序事件、游标跳变。
+- 全量重建：清空本地游标、超过 30 天、强制修复。
+- 通知：完成/删除/改 due 后取消；垃圾箱恢复后重排；汇总时间变更；账户切换。
 - 迁移：0.5.1 → 0.6.0；游客数据导入；预置类型不重复。
 - 性能：1000/5000 条 todos 的 pull 与页面刷新；同步不卡 UI。
 - 时钟：手动改设备时间、跨时区。
 
 ### 15.2 服务端测试
 
-- RLS：用户 A 不能 select/写用户 B。
-- RPC：伪造 user_id、重复 op_id、非法 parent/priority/entity、超大 payload。
+- 越权：A 的 token 读写 B 的数据必须 404；伪造 `user_id` 无效。
+- 认证：密码哈希强度、限流、锁定、refresh 重用检测。
+- 同步：重复 op_id、非法 parent/priority/entity、超大 payload、并发 push 同一 todo。
 - change log：seq 单调、事务原子、删除快照。
-- 并发：两个客户端同时 push 同一 todo。
+- 清理任务：7 天边界、批量删除、purge 记录。
 
 ---
 
@@ -874,30 +1060,43 @@ supabase/migrations/
 
 | 风险 | 影响 | 对策 |
 |---|---|---|
-| 冲突覆盖用户输入 | 数据丢失 | 三方合并 + HLC + 冲突日志；关键字段后续可加副本 |
-| 中国大陆无法稳定访问 Supabase | 同步不可用 | 先确认部署区域；自托管香港/国内或换后端 |
+| 冲突覆盖用户输入 | 数据丢失 | 三方合并 + 字段级 HLC；删除只写 tombstone，不整行覆盖 |
+| 删除与完成互相覆盖 | 结果不可解释 | 字段分离 + 删除优先 + 完成保留 + 专项测试 |
+| 垃圾箱过期误删 | 用户找不回 | 7 天倒计时 + 到期前提示 + 永久删除二次确认 |
+| 国内服务器备案/带宽 | 无法访问或慢 | 提前备案；香港节点兜底；静态资源走 CDN |
+| 自建认证被撞库 | 账户被盗 | Argon2id + 限流 + 失败锁定 + 强密码规则 |
 | 本地闹钟无法实时撤销 | 过期提醒 | v1 说明最终一致；Phase 2 FCM |
-| 多账户/游客迁移复杂 | 数据串/丢失 | v1 限制活跃账户；新账户导入；已有账户不自动合并 |
+| 多账户/游客迁移复杂 | 数据串/丢失 | 单活跃账户；新账户导入；已有账户不自动合并 |
 | 类型树成环/重名 | 数据异常 | 服务端校验 + 客户端回退 + 唯一索引 |
-| 硬删除改软删除回归 | 列表/统计/唯一索引错 | schema 测试 + 全查询审查 |
+| 硬删除改软删除回归 | 列表/统计/索引错 | schema 测试 + 全查询审查 + 垃圾箱独立用例 |
 | outbox 重复/乱序 | 重复数据 | op_id 幂等 + 单飞 + 服务端事务 |
-| RLS 配置错误 | 越权 | 自动化 RLS 测试；禁止 service role 进客户端 |
-| 后台不同步 | 实时性不达预期 | 明确“前台实时、后台最终一致”；可选 FCM |
+| 后台不同步 | 实时性不达预期 | 明确「前台实时、后台最终一致」；可选 FCM |
 
 ---
 
-## 17. 待确认决策
+## 17. 决策记录与待确认
 
-1. **后端与区域**：Supabase Cloud 新加坡 / 自托管香港 / 国内云？这决定网络和合规。
-2. **登录**：邮箱 OTP 是否可接受？是否需要密码或 Google。
-3. **游客迁移**：新账户自动导入本机数据；已有账户是否接受“仅使用云端，不自动合并”？
-4. **冲突**：同一字段冲突按 HLC LWW 是否可接受？是否需要“冲突副本”？
-5. **通知**：是否接受 v1 的跨设备通知最终一致？是否排期 FCM？
-6. **多账户**：单设备单活跃账户是否够用？
-7. **设置**：`sort_mode` 是否账户级同步？
-8. **数据保留**：tombstone/change log 30 天是否足够？
+### 17.1 已确认（2026-12-09）
 
-**建议默认**：Supabase Cloud 新加坡 + 邮箱 OTP + 新账户导入/已有账户仅云端 + LWW 三方合并 + v1 不做 FCM + 单活跃账户 + sort_mode 同步 + 保留 30 天。
+| 项 | 决策 |
+|---|---|
+| 后端 | 国内服务器自建（Node.js + PostgreSQL + WebSocket） |
+| 登录 | 账户名 + 密码，账户入库，密码只存哈希 |
+| 删除 | 字段级 tombstone，进垃圾箱保留 7 天，可恢复 |
+| 删除 vs 完成 | 删除优先展示、完成记录保留，两者不互相覆盖 |
+
+### 17.2 待确认
+
+1. **游客迁移**：新账户是否自动导入本机数据？已有账户是否接受 v1「仅使用云端，不自动合并」？
+2. **找回密码**：v1 是否先不做自助重置？是否要预留邮箱/手机号字段？
+3. **通知**：是否接受 v1 跨设备通知最终一致？是否排期 FCM？
+4. **多账户**：单设备单活跃账户是否够用？
+5. **设置**：`sort_mode` 账户级同步是否可以？
+6. **垃圾箱**：7 天是否合适？是否需要「清空垃圾箱」入口？
+
+### 17.3 建议默认
+
+国内自建 + 账户密码 + 7 天垃圾箱 + 删除优先/完成保留 + 新账户导入/已有账户仅云端 + v1 不做 FCM + 单活跃账户 + sort_mode 同步。
 
 ---
 
@@ -909,15 +1108,16 @@ supabase/migrations/
 sequenceDiagram
   participant U as User
   participant A as App
-  participant S as Supabase Auth
-  participant B as Backend/Postgres
-  U->>A: 输入邮箱 + OTP
-  A->>S: signInWithOtp / verifyOtp
-  S-->>A: JWT + user_id
-  A->>B: initialize_account(user_id)
-  B-->>A: 预置类型/设置
-  A->>A: 打开 account DB，pull
-  A->>B: push 游客导入数据（可选）
+  participant S as Auth API
+  participant B as Postgres
+  U->>A: 输入账户名 + 密码
+  A->>S: POST /auth/register 或 /auth/login
+  S->>B: 校验 Argon2id / 写入 users
+  S-->>A: access + refresh token
+  A->>B: GET /sync/snapshot（新账户只含预置类型/设置）
+  B-->>A: 快照
+  A->>A: 打开 account DB，写入本地
+  A->>B: POST /sync/push（游客导入数据，可选）
   A->>A: reconcile 通知
 ```
 
@@ -928,15 +1128,15 @@ sequenceDiagram
   participant A as Device A
   participant L as A Local DB
   participant B as Postgres
-  participant R as Realtime
+  participant R as WebSocket
   participant C as Device B
   A->>L: 写 todo + outbox
-  A->>B: push_changes
+  A->>B: POST /sync/push
   B->>B: revision+1, insert sync_changes
   B-->>A: applied + revision
-  R-->>C: sync_changes insert
+  R-->>C: 变更信号 + seq
   C->>C: debounce 150ms
-  C->>B: pull_changes(after_seq)
+  C->>B: GET /sync/changes?after_seq=
   B-->>C: 变更快照
   C->>C: 本地事务应用 + bump + 通知重排
 ```
@@ -958,17 +1158,22 @@ sequenceDiagram
 
 ## 19. 代码层改造清单（供排期）
 
-- [ ] `supabase/` 工程 + migrations + RLS + RPC + seed
+- [ ] `server/` 工程：Fastify + Postgres + 迁移 + Docker Compose
+- [ ] `server/auth`：注册/登录/刷新/登出、Argon2id、限流
+- [ ] `server/sync`：push / changes / snapshot、事务、幂等
+- [ ] `server/ws`：订阅、鉴权、断线
+- [ ] `server/jobs`：7 天垃圾箱清理、purge 记录
 - [ ] `src/sync/clock.ts` HLC + 单元测试
-- [ ] `src/sync/merge.ts` 三方合并 + 测试
-- [ ] `src/db/migrations.ts` v2：同步列/表/软删除索引
+- [ ] `src/sync/merge.ts` 三方合并（含删除 vs 完成）+ 测试
+- [ ] `src/db/migrations.ts` v2：同步列/表、垃圾箱索引
 - [ ] `src/db/client.ts` 账户库工厂 + 关闭/切换
 - [ ] `src/db/bootstrap.ts` 游客/账户启动策略 + 会话恢复
-- [ ] `src/db/*repository.ts` 软删除 + outbox + revision
+- [ ] `src/db/*repository.ts` 软删除、batch、outbox、revision
 - [ ] `src/sync/engine.ts` push/pull/状态机/重试/全量
-- [ ] `src/sync/realtime.ts` 订阅/重连
-- [ ] `src/stores/account.ts` + 登录/账户 UI
+- [ ] `src/sync/realtime.ts` WebSocket 订阅/重连
+- [ ] `src/stores/account.ts` + 登录/注册 UI
 - [ ] `src/stores/sync.ts` + 同步状态 UI
+- [ ] `src/app/trash.tsx` 垃圾箱列表/恢复/剩余天数
 - [ ] `NotificationBootstrap` 账户切换 + 重排
 - [ ] 设置页账户/设备分组
 - [ ] 双设备 e2e 脚本/测试
@@ -976,4 +1181,4 @@ sequenceDiagram
 
 ---
 
-> 本文为方案草案。确认第 17 节决策后，再拆成可执行的实现任务和数据库迁移。
+> 本文为方案草案。确认第 17.2 节待确认项后，再拆成可执行的实现任务和数据库迁移。
