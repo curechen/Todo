@@ -1,16 +1,14 @@
 # 小陈待办 · 多设备账户同步技术方案
 
-> 版本：v0.2（草案，待评审）  
+> 版本：v0.3（草案，待评审）  
 > 日期：2026-12-09  
 > 对应 App：v0.5.1  
 > 范围：账户体系 + 多设备数据同步 + 实时更新；本文只做设计，不改代码
 
-**v0.2 变更**
+**版本变更**
 
-- 后端从 Supabase 改为**国内服务器自建**（Node.js + PostgreSQL + WebSocket）。
-- 登录从邮箱 OTP 改为**账户名 + 密码**，账户数据入库，密码只存哈希。
-- 删除改为**字段级 tombstone + 7 天垃圾箱**，可恢复；与「完成」互不覆盖。
-- 补充「删除 vs 完成」的跨设备合并语义与测试用例。
+- **v0.2**：后端从 Supabase 改为国内服务器自建；登录从邮箱 OTP 改为账户名 + 密码；删除改为字段级 tombstone + 7 天垃圾箱；补充「删除 vs 完成」合并语义。
+- **v0.3**：后端确定为 **Java 21 + Spring Boot 3 + MySQL 8**；补齐 MySQL 方言适配、seq 提交顺序、软删除唯一约束处理。
 
 ---
 
@@ -18,10 +16,10 @@
 
 采用 **local-first + 服务端权威变更日志** 的方案：
 
-- **后端**：国内服务器自建（Node.js + Fastify/NestJS + PostgreSQL + WebSocket），不用 Supabase / Firebase。
+- **后端**：国内服务器自建，**Java 21 + Spring Boot 3 + MySQL 8 + WebSocket**，不用 Supabase / Firebase。
 - **账户**：自建账户体系，账户名 + 密码；密码只存 Argon2id 哈希；JWT access token（15 分钟）+ 旋转 refresh token（30 天）。
 - **本地**：每个账户一个独立 SQLite 数据库，离线可用、操作即时生效；所有写操作先落本地。
-- **服务端**：PostgreSQL；`sync_changes` 是唯一增量源，客户端按自增 `seq` 游标拉取。
+- **服务端**：MySQL 8；`sync_changes` 是唯一增量源，客户端按每用户递增 `seq` 游标拉取。
 - **同步**：本地 outbox 推送 + 服务端 revision 乐观并发 + HLC 最后写入胜出 + 非重叠字段三方合并。
 - **删除**：字段级 tombstone（`deleted_at`），进入「垃圾箱」保留 **7 天**，可恢复；7 天后硬删除。类型子树用 `delete_batch_id` 整批进出垃圾箱。
 - **删除 vs 完成**：删除只控制可见性，完成只写 `completed_at`，两者互不覆盖。删除优先展示、完成记录保留；从垃圾箱恢复后直接进入「已完成」。
@@ -137,9 +135,9 @@ settings(key, value)
 └───────────────────────────────┬──────────────────────────────────────────────┘
                                 │ HTTPS / WSS
 ┌───────────────────────────────▼──────────────────────────────────────────────┐
-│ 自建后端（Node.js + Fastify）                                                 │
+│ 自建后端（Spring Boot 3）                                                     │
 │  Auth（账户名 + 密码，JWT + refresh token）                                   │
-│  PostgreSQL（应用层按 user_id 隔离）                                          │
+│  MySQL 8（应用层按 user_id 隔离）                                             │
 │    users / devices / types / todos / settings / sync_changes / sync_ops      │
 │  WebSocket（只推「有新变更」信号）                                             │
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -171,46 +169,51 @@ settings(key, value)
 ### 4.1 账户与登录方式
 
 **注册**：账户名（3–24 字符，唯一，大小写不敏感）+ 密码（8–64 字符）+ 可选邮箱（用于后续找回）。
-**登录**：账户名 + 密码，服务端用 Argon2id 校验。
-**会话**：JWT access token（15 分钟）+ refresh token（30 天，每次刷新旋转，服务端只存哈希）。
+**登录**：账户名 + 密码，Spring Security 校验哈希。
+**会话**：JWT access token（15 分钟，jjwt 签发）+ refresh token（30 天，每次刷新旋转，服务端只存 SHA-256）。
 **存储**：token 存 `expo-secure-store`；密码永不落本地、永不打印。
-**风控**：单账户连续失败 5 次锁定 15 分钟；按 IP + 账户双维度限流；注册限流。
+**风控**：单账户连续失败 5 次锁定 15 分钟；按 IP + 账户双维度限流（Bucket4j）；注册限流。
 
-服务端账户表：
+服务端账户表（MySQL 8）：
 
 ```sql
 create table users (
-  id uuid primary key default gen_random_uuid(),
-  username text not null,
-  username_lower text generated always as (lower(username)) stored,
-  password_hash text not null,            -- Argon2id，含 salt
-  email text,
-  email_lower text generated always as (lower(email)) stored,
-  status text not null default 'active',  -- active | disabled
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  last_login_at timestamptz,
-  password_changed_at timestamptz
-);
-
-create unique index users_username_uq on users(username_lower);
-create unique index users_email_uq on users(email_lower) where email is not null;
+  id char(36) primary key,
+  username varchar(64) not null,
+  username_lower varchar(64) not null,
+  password_hash varchar(255) not null,
+  email varchar(255) null,
+  email_lower varchar(255) null,
+  status varchar(16) not null default 'active',
+  created_at bigint not null,
+  updated_at bigint not null,
+  last_login_at bigint null,
+  password_changed_at bigint null,
+  unique key users_username_uq (username_lower),
+  unique key users_email_uq (email_lower)
+) engine=InnoDB default charset=utf8mb4;
 
 create table refresh_tokens (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references users(id) on delete cascade,
-  token_hash text not null,               -- sha256(refresh token)
-  device_id uuid,
-  expires_at timestamptz not null,
-  revoked_at timestamptz,
-  created_at timestamptz not null default now()
-);
-create index refresh_tokens_user_idx on refresh_tokens(user_id);
+  id char(36) primary key,
+  user_id char(36) not null,
+  token_hash char(64) not null,
+  device_id char(36) null,
+  expires_at bigint not null,
+  revoked_at bigint null,
+  created_at bigint not null,
+  key refresh_tokens_user_idx (user_id),
+  key refresh_tokens_hash_idx (token_hash)
+) engine=InnoDB default charset=utf8mb4;
 ```
+
+说明：
+
+- `email_lower` 可空；MySQL 唯一索引允许多个 NULL，正好满足「邮箱可选且唯一」。
+- 时间统一用 `bigint` 存 epoch 毫秒，与客户端协议一致，避免时区问题。
 
 **密码存储**
 
-- Argon2id（memory 64 MB、iterations 3、parallelism 1）；内存受限环境可用 bcrypt cost 12。
+- `BCryptPasswordEncoder`（cost 12）即可；要用 Argon2id 需额外引入 BouncyCastle，收益有限。
 - 只存哈希 + salt，不存明文、不做可逆加密。
 - 改密码后吊销该账户全部 refresh token（当前设备可重新登录）。
 - v1 不做自助找回密码；需要时由管理员重置，或后续接邮箱验证码。
@@ -291,7 +294,7 @@ v1 建议：
 
 ### 5.1 服务端表
 
-> PostgreSQL 16；业务表都带 `user_id`，主键 `(user_id, id)`；时间统一 `timestamptz`。
+> MySQL 8.0.36+ / 8.4 LTS，InnoDB，`utf8mb4`；业务表都带 `user_id`，主键 `(user_id, id)`；时间统一 `bigint` epoch 毫秒。
 
 ```sql
 -- 账户（见 4.1）
@@ -299,104 +302,119 @@ create table users (...);
 
 -- 设备
 create table devices (
-  id uuid primary key,
-  user_id uuid not null references users(id) on delete cascade,
-  name text not null,
-  platform text not null default 'android',
-  app_version text,
-  last_seen_at timestamptz,
-  created_at timestamptz not null default now(),
-  revoked_at timestamptz
-);
-create index devices_user_idx on devices(user_id);
+  id char(36) primary key,
+  user_id char(36) not null,
+  name varchar(64) not null,
+  platform varchar(16) not null default 'android',
+  app_version varchar(32) null,
+  last_seen_at bigint null,
+  created_at bigint not null,
+  revoked_at bigint null,
+  key devices_user_idx (user_id)
+) engine=InnoDB default charset=utf8mb4;
 
 -- 类型
 create table types (
-  user_id uuid not null references users(id) on delete cascade,
-  id text not null,
-  parent_id text,
-  name text not null,
-  icon text not null,
+  user_id char(36) not null,
+  id varchar(64) not null,
+  parent_id varchar(64) null,
+  parent_key varchar(64) generated always as (coalesce(parent_id, '')) stored,
+  name varchar(100) not null,
+  icon varchar(64) not null,
   sort_order bigint not null,
-  created_at timestamptz not null,
-  updated_at timestamptz not null,
-  deleted_at timestamptz,
-  delete_batch_id uuid,
+  created_at bigint not null,
+  updated_at bigint not null,
+  deleted_at bigint null,
+  delete_batch_id char(36) null,
   revision bigint not null default 0,
-  content_hlc text not null,
-  deleted_hlc text,
-  updated_hlc text not null,       -- max(content_hlc, deleted_hlc)
-  updated_by uuid not null,
+  content_hlc varchar(48) not null,
+  deleted_hlc varchar(48) null,
+  updated_hlc varchar(48) not null,
+  updated_by char(36) not null,
   primary key (user_id, id),
-  foreign key (user_id, parent_id) references types(user_id, id)
-);
-
-create unique index types_parent_name_uq
-  on types(user_id, coalesce(parent_id, ''), name) where deleted_at is null;
-create index types_trash_idx on types(user_id, deleted_at) where deleted_at is not null;
+  unique key types_parent_name_uq (user_id, parent_key, name),
+  key types_parent_sort_idx (user_id, parent_key, sort_order),
+  key types_trash_idx (user_id, deleted_at),
+  constraint types_parent_fk foreign key (user_id, parent_id)
+    references types (user_id, id)
+) engine=InnoDB default charset=utf8mb4;
 
 -- 待办
 create table todos (
-  user_id uuid not null references users(id) on delete cascade,
-  id text not null,
-  name text not null,
-  type_id text not null,
-  priority smallint not null check (priority between 1 and 4),
-  due_at timestamptz,
-  detail text not null default '',
-  completed_at timestamptz,
-  created_at timestamptz not null,
-  updated_at timestamptz not null,
-  deleted_at timestamptz,
-  delete_batch_id uuid,
+  user_id char(36) not null,
+  id varchar(64) not null,
+  name varchar(200) not null,
+  type_id varchar(64) not null,
+  priority tinyint not null,
+  due_at bigint null,
+  detail varchar(2000) not null default '',
+  completed_at bigint null,
+  created_at bigint not null,
+  updated_at bigint not null,
+  deleted_at bigint null,
+  delete_batch_id char(36) null,
   revision bigint not null default 0,
-  content_hlc text not null,       -- name/type/priority/due/detail
-  completed_hlc text,              -- completed_at
-  deleted_hlc text,                -- deleted_at
-  updated_hlc text not null,       -- max(三者)，排序/展示用
-  updated_by uuid not null,
+  content_hlc varchar(48) not null,      -- name/type/priority/due/detail
+  completed_hlc varchar(48) null,        -- completed_at
+  deleted_hlc varchar(48) null,          -- deleted_at
+  updated_hlc varchar(48) not null,      -- max(三者)，排序/展示用
+  updated_by char(36) not null,
   primary key (user_id, id),
-  foreign key (user_id, type_id) references types(user_id, id)
-);
-
-create index todos_active_idx
-  on todos(user_id, completed_at, due_at) where deleted_at is null;
-create index todos_trash_idx on todos(user_id, deleted_at) where deleted_at is not null;
+  key todos_active_idx (user_id, deleted_at, completed_at, due_at),
+  key todos_trash_idx (user_id, deleted_at),
+  constraint todos_type_fk foreign key (user_id, type_id)
+    references types (user_id, id)
+) engine=InnoDB default charset=utf8mb4;
 
 -- 账户级设置（设备级设置不同步）
 create table settings (
-  user_id uuid not null references users(id) on delete cascade,
-  key text not null,
-  value text not null,
-  updated_at timestamptz not null,
+  user_id char(36) not null,
+  `key` varchar(64) not null,
+  `value` varchar(1024) not null,
+  updated_at bigint not null,
   revision bigint not null default 0,
-  updated_hlc text not null,
-  updated_by uuid not null,
-  primary key (user_id, key)
-);
+  content_hlc varchar(48) not null,
+  updated_hlc varchar(48) not null,
+  updated_by char(36) not null,
+  primary key (user_id, `key`)
+) engine=InnoDB default charset=utf8mb4;
+
+-- 每个用户的同步游标：push 事务里加行锁，保证 seq 顺序 = 提交顺序
+create table user_sync_state (
+  user_id char(36) primary key,
+  last_seq bigint not null default 0
+) engine=InnoDB default charset=utf8mb4;
 
 -- 变更日志：客户端增量的唯一来源
 create table sync_changes (
-  seq bigint generated always as identity primary key,
-  user_id uuid not null references users(id) on delete cascade,
-  entity text not null check (entity in ('type','todo','setting')),
-  entity_id text not null,
-  op text not null check (op in ('upsert','delete','restore','purge')),
+  user_id char(36) not null,
+  seq bigint not null,
+  entity varchar(16) not null,
+  entity_id varchar(64) not null,
+  op varchar(16) not null,               -- upsert | delete | restore | purge
   revision bigint not null,
-  payload jsonb not null,
-  device_id uuid,
-  changed_at timestamptz not null default now()
-);
-create index sync_changes_user_seq_idx on sync_changes(user_id, seq);
+  payload json not null,
+  device_id char(36) null,
+  changed_at bigint not null,
+  primary key (user_id, seq)
+) engine=InnoDB default charset=utf8mb4;
 
 -- 幂等：同一个 op_id 只应用一次
 create table sync_ops (
-  user_id uuid not null references users(id) on delete cascade,
-  op_id uuid not null,
-  applied_at timestamptz not null default now(),
+  user_id char(36) not null,
+  op_id char(36) not null,
+  applied_at bigint not null,
   primary key (user_id, op_id)
-);
+) engine=InnoDB default charset=utf8mb4;
 ```
+
+说明：
+
+- `seq` 是**每用户独立**的递增号，所以主键是 `(user_id, seq)`，不是全局自增。
+- `types.parent_key` 是生成列，用来替代 PostgreSQL 的 `coalesce(parent_id,'')` 唯一索引。
+- `sync_changes` 的主键 `(user_id, seq)` 就是拉取索引：`WHERE user_id=? AND seq>? ORDER BY seq LIMIT ?`。
+- `payload` 用 `json` 列，写入时传合法 JSON 字符串即可（JdbcTemplate 直接 setString）。
+- MySQL 没有部分索引；垃圾箱查询用 `(user_id, deleted_at)` 普通索引，活跃查询用 `(user_id, deleted_at, completed_at, due_at)`。
 
 `payload` 存变更后的**完整行快照**；删除时也存整行（含 `completed_at`），但服务端只更新 tombstone 字段，见 7.2。
 
@@ -404,7 +422,7 @@ create table sync_ops (
 
 隔离由应用层保证（不依赖数据库 RLS）：
 
-- 所有 HTTP / WebSocket 请求先校验 JWT，从 token 取 `user_id`，**绝不信任客户端传入的 user_id**。
+- 所有 HTTP / WebSocket 请求先过 Spring Security 的 JWT Filter，从 token 取 `user_id`，**绝不信任客户端传入的 user_id**。
 - 所有 SQL 必须带 `user_id = $currentUser`；仓储层统一封装，禁止裸拼。
 - WebSocket 按 `user_id` 分组，服务端校验订阅者身份。
 - 数据库账号最小权限：应用账号只能 CRUD 业务表，不能 DDL。
@@ -505,7 +523,7 @@ create table sync_shadow (
 
 **过期清理**
 
-- 每天 03:00（服务端时区）硬删除 `deleted_at < now() - interval '7 days'`，写 `op = purge`。
+- 每天 03:00（服务端时区）清理 7 天前的数据：先查出待删行 → 写 `op = purge`（含最后快照）→ 再删除行（先 todos 后 types，满足外键），全程在**同一事务**内。
 - 客户端本地也按 7 天清理；下次同步以服务端为准。
 - `sync_changes` 保留 **30 天**，比垃圾箱长，离线 8–30 天的设备仍能拉到 delete/purge。
 
@@ -525,6 +543,14 @@ create table sync_shadow (
 - 完成优先会复活用户明确删掉的内容，通常更难接受。
 - 单状态 LWW 让结果依赖「谁先到服务器」，离线删除很容易被在线完成覆盖，不可解释。
 - 字段分离后两个操作都幂等、可合并，最终状态与到达顺序无关。
+
+**MySQL 唯一索引与软删除**
+
+MySQL 没有「部分唯一索引」，垃圾箱里的类型仍占用 `(user_id, parent_key, name)`。处理方式：
+
+- 删除时把 `name` 改写为 `原名 + '␟' + id`（`` 分隔符；注册/改名校验禁止控制字符）。
+- 恢复时改回原名；若原名已被占用 → 加「已恢复」后缀。
+- 这样同名类型删除后可立即新建，且不会出现重复。
 
 **类型子树删除**
 
@@ -688,17 +714,19 @@ GET /sync/snapshot?cursor=0&limit=500
 服务端 `POST /sync/push` 内部：
 
 1. 从 JWT 取 `user_id`；校验 `device_id` 属于该用户。
-2. 对每条 op：
-   - `sync_ops` 插入 `(user_id, op_id)`；冲突则说明重复，直接返回已应用结果。
+2. `SELECT last_seq FROM user_sync_state WHERE user_id = ? FOR UPDATE`：行锁持有到事务提交，保证**同一用户的 seq 顺序 == 提交顺序**，避免「小 seq 晚提交」导致客户端漏拉。
+3. 对每条 op：
+   - `sync_ops` 插入 `(user_id, op_id)`；主键冲突说明重复，直接返回已应用结果。
    - 查当前行；若 `current.revision != base_revision` → 返回 `conflict` + current。
-   - 校验 parent 不自环、type 属于同一用户、name 不冲突。
+   - 校验 parent 不自环、type 属于同一用户、name 不冲突（软删除的类型名已改写，不参与冲突）。
    - 逐字段比较：若某字段的 HLC <= 服务端对应字段 HLC → 该字段忽略，避免旧写入覆盖新写入；内容、完成、删除三者互不干扰。
-   - `delete` 只写 `deleted_at` / `delete_batch_id`；`upsert` 不主动清空 `deleted_at`；只有 `restore` 清空。
+   - `delete` 只写 `deleted_at` / `delete_batch_id`，并把 `name` 改写为「原名 + 分隔符 + id」；`upsert` 不主动清空 `deleted_at`；只有 `restore` 清空并还原 `name`。
    - 更新行：`revision = current.revision + 1`、`updated_hlc`、`updated_by`。
-   - 写 `sync_changes` 完整快照。
-3. 返回结果和最新 seq。
+   - 用 `user_sync_state` 分配的 seq 写 `sync_changes` 完整快照。
+4. `UPDATE user_sync_state SET last_seq = ? WHERE user_id = ?`；提交。
+5. 返回结果和最新 seq。
 
-所有操作在一个 Postgres 事务中；要么整批成功，要么整批回滚，避免部分应用。
+所有操作在一个 MySQL 事务（InnoDB）中；要么整批成功，要么整批回滚，避免部分应用。
 
 ---
 
@@ -852,38 +880,77 @@ UI 建议在「我的」页显示“已同步 / 同步中 / 离线 / N 条待上
 
 ---
 
-## 10. 后端与部署（国内自建）
+## 10. 后端与部署（Java / Spring / MySQL）
 
-### 10.1 技术选型
+### 10.1 结论：可行
 
-| 层 | 选择 | 理由 |
+Spring Boot + MySQL + WebSocket 完全能承载这套同步协议，是主流组合。真正需要改的是**数据库方言**和**并发/索引细节**，同步协议本身不变。
+
+### 10.2 技术选型
+
+| 层 | 选择 | 说明 |
 |---|---|---|
-| 运行时 | Node.js 22 + TypeScript | 与 App 同语言，类型可共享 |
-| 框架 | Fastify（单人/轻量）或 NestJS（结构完整） | 本项目推荐 Fastify，模块少、启动快 |
-| 数据库 | PostgreSQL 16 | 事务、JSONB、部分索引、可靠 |
-| 实时 | 原生 WebSocket（ws） | 只推「有变更」信号，不引入第三方 |
-| 缓存/限流 | Redis（可选） | 登录限流、token 黑名单；v1 可先内存 |
-| 反向代理 | Caddy 或 Nginx | TLS、gzip、WebSocket upgrade |
-| 部署 | Docker Compose（api + postgres + redis + caddy） | 单机足够，后续可拆 |
-| 日志 | pino 结构化日志 | 便于检索，不打印敏感字段 |
+| JDK | Java 21 LTS | Spring Boot 3.3+ 要求 17+ |
+| 框架 | Spring Boot 3.3.x | Web MVC + Security + WebSocket |
+| 数据访问 | JdbcTemplate + 手写 SQL（推荐）或 MyBatis | 同步是显式 SQL + CAS，不适合 JPA 脏检查 |
+| 数据库 | MySQL 8.0.36+ / 8.4 LTS | 需要生成列、CTE、`utf8mb4` |
+| 迁移 | Flyway | `V1__init.sql` 起 |
+| 认证 | Spring Security + jjwt 0.12 | 无状态 JWT Filter |
+| 密码 | `BCryptPasswordEncoder`（cost 12） | Argon2 需 BouncyCastle |
+| 实时 | Spring WebSocket（原生 Handler） | 只推信号，不用 STOMP |
+| 限流 | Bucket4j + Caffeine | 单机够用，后续换 Redis |
+| 连接池 | HikariCP | Spring Boot 默认 |
+| 可观测 | Actuator + Micrometer | 健康检查、指标 |
+| 部署 | Docker Compose（app + mysql + caddy） | 单机足够 |
 
-### 10.2 部署拓扑
+**为什么不用 JPA**：`push` 需要「按 revision 做 CAS 更新 + 逐字段 HLC 比较 + 同一事务写 change log」，用 `UPDATE ... WHERE revision = ?` 判断影响行数最直接；JPA 的实体缓存和自动 flush 反而容易踩坑。
+
+### 10.3 MySQL 适配要点
+
+| 原设计（PostgreSQL） | MySQL 方案 | 注意 |
+|---|---|---|
+| `jsonb` | `json` | 本项目不做 JSON 索引，够用 |
+| `timestamptz` | `bigint` epoch 毫秒 | 与客户端一致，无时区问题 |
+| 部分索引 `where deleted_at is null` | 普通复合索引，`deleted_at` 放前面 | 索引略大，功能不受影响 |
+| 部分唯一索引 | **删除时改名** + 应用层校验 | MySQL 没有部分唯一索引，必须处理 |
+| `generated always as identity` | 自建 `user_sync_state.last_seq` | 保证提交顺序，见 6.6 |
+| `coalesce(parent_id,'')` 唯一索引 | 生成列 `parent_key`（stored） | MySQL 8.0 支持 |
+| `RETURNING` | 客户端生成 ID + `GeneratedKeyHolder` | ID 本来就在客户端生成 |
+| `interval '7 days'` | `DATE_SUB(NOW(3), INTERVAL 7 DAY)` 或毫秒比较 | 无影响 |
+
+### 10.4 目录结构
+
+```
+server/
+  pom.xml
+  src/main/java/com/curechen/todo/
+    TodoSyncApplication.java
+    config/    SecurityConfig, WebSocketConfig, JacksonConfig
+    auth/      AuthController, AuthService, JwtService, PasswordService
+    sync/      SyncController, SyncService, ChangeLogRepository, SeqAllocator
+    ws/        SyncWebSocketHandler, WsSessionRegistry
+    trash/     TrashService, TrashCleanupJob
+    common/    ApiException, GlobalExceptionHandler, Hlc, Ids
+  src/main/resources/
+    application.yml
+    db/migration/V1__init.sql
+```
+
+### 10.5 部署拓扑
 
 ```
 Internet
    │ HTTPS / WSS (443)
    ▼
-Caddy / Nginx ──► API (Fastify :3000) ──► PostgreSQL
-                      │
-                      └──► Redis（可选）
+Caddy / Nginx ──► Spring Boot (app :8080) ──► MySQL 8
 ```
 
-- 域名 + 证书；大陆服务器需 ICP 备案，未备案可用香港节点。
-- 数据库与 Redis 不对公网开放，只允许内网访问。
-- 每日 `pg_dump` 到对象存储，保留 14 天。
-- 密钥（JWT secret、数据库密码）走环境变量，不进仓库。
+- 大陆服务器需 ICP 备案，未备案可用香港节点。
+- MySQL 不对公网开放；应用账号最小权限。
+- 每日 `mysqldump --single-transaction` 到对象存储，保留 14 天。
+- 密钥走环境变量：`JWT_SECRET`、`MYSQL_PASSWORD`。
 
-### 10.3 接口
+### 10.6 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -897,12 +964,11 @@ Caddy / Nginx ──► API (Fastify :3000) ──► PostgreSQL
 | GET | `/devices` | 设备列表 |
 | WS | `/ws?token=` | 变更信号 |
 
-### 10.4 运维与成本
+### 10.7 成本与学习曲线
 
-- 2C4G 单机可支撑早期用户；Postgres 同机部署。
-- Caddy 自动续期证书；日志按天轮转。
-- 关键指标：5xx 比例、push 延迟、DB 连接数、磁盘、change log 增长。
-- 备份恢复每季度演练一次。
+- 2C4G 单机可支撑早期用户；MySQL 同机部署。
+- 对前端工程师：Spring Security + JWT + 事务隔离是本项目的主要学习点；建议先跑通「注册/登录 + push/pull」，再加 WebSocket。
+- 相比 Node 方案，Java 版 P1 大约多 2–3 天（工程搭建、Security 配置、Flyway、调试）。
 
 ---
 
@@ -926,16 +992,7 @@ src/stores/sync.ts
 src/app/account/     # 登录、注册、账户、设备、同步状态
 src/app/trash.tsx    # 垃圾箱
 
-server/
-  src/
-    auth/            # 注册/登录/刷新/登出、Argon2id
-    sync/            # push / changes / snapshot
-    ws/              # WebSocket 订阅
-    db/              # 连接池、迁移、仓储
-    jobs/            # 7 天垃圾箱清理
-  migrations/
-  docker-compose.yml
-  .env.example
+server/              # Spring Boot，结构见 10.4
 ```
 
 ### 11.2 需要改的现有模块
@@ -972,13 +1029,15 @@ server/
 
 ## 12. 安全与隐私
 
-- 密码 Argon2id 哈希；登录限流 + 失败锁定；不记录明文密码。
-- access token 15 分钟；refresh token 旋转、服务端只存哈希；登出吊销。
-- 所有接口强制 JWT；SQL 一律带 `user_id`；越权用例进测试。
-- 全站 HTTPS / WSS；启用 HSTS；禁止明文 HTTP 回退。
-- 数据库不对公网暴露；应用账号最小权限。
-- 本地 SQLite 默认不加密；依赖系统沙箱 + 锁屏；如需要更高安全再评估 SQLCipher。
-- 账户注销：`users.status = 'disabled'`，30 天后硬删并级联业务数据。
+- 密码用 Spring Security `BCryptPasswordEncoder`（cost 12）；Argon2id 需额外引入 BouncyCastle。
+- 登录限流（Bucket4j）+ 失败锁定；不记录明文密码。
+- JWT 用 jjwt 签发（HMAC-SHA256）；access 15 分钟；refresh 旋转、服务端只存 SHA-256。
+- Spring Security 无状态 Filter：`/auth/**` 放行，其余全部要求 Bearer token。
+- SQL 一律带 `user_id`；越权用例进测试。
+- 全站 HTTPS / WSS；启用 HSTS。
+- MySQL 不对公网暴露；应用账号只授予业务表 CRUD。
+- 本地 SQLite 不加密；依赖系统沙箱；后续可评估 SQLCipher。
+- 账户注销：`status='disabled'`，30 天后硬删并级联。
 - 日志脱敏：不打印待办正文、密码、token、邮箱。
 - 防滥用：注册/登录限流；push 单批 50 条 / 1 MB；change log 30 天。
 
@@ -997,14 +1056,14 @@ server/
 
 ### 13.2 服务端迁移
 
-- `server/migrations` 按序号执行；先建表/索引，再上接口。
-- 新账户初始化：4 个预置类型 + 默认设置，同一事务。
+- Flyway `V1__init.sql` 起，按版本递增；禁止修改已执行的历史脚本。
+- 新账户注册事务内初始化：4 个预置类型 + 默认设置 + `user_sync_state` 行。
 - 客户端版本兼容：旧版 0.5.1 不登录不受影响。
 
 ### 13.3 发布顺序
 
 1. 0.6.0：本地软删除 + 垃圾箱 + 同步表 + 账户入口隐藏，验证无回归。
-2. 后端上线（注册/登录/同步接口），内部账户测试。
+2. Spring Boot 服务上线（注册/登录/同步接口），内部账户测试。
 3. 0.7.0：开启同步 beta，先支持「新账户 + 游客数据导入」。
 4. 0.8.0：WebSocket 实时、垃圾箱跨设备、已有账户合并（可选）。
 
@@ -1015,13 +1074,15 @@ server/
 | 阶段 | 内容 | 估算（单人） |
 |---|---|---|
 | P0 本地基座 | schema v2、软删除/垃圾箱、batch、outbox、shadow、HLC、通知兼容 | 5–6 天 |
-| P1 后端与账户 | Node 服务、Postgres、注册/登录/JWT、push/changes/snapshot、账户库、登录 UI | 6–8 天 |
+| P1 后端与账户 | Spring Boot 工程、MySQL/Flyway、注册登录/JWT、push/changes/snapshot、账户库、登录 UI | 8–11 天 |
 | P2 同步核心 | 游标、幂等、重试、三方合并、删除/完成合并、冲突提示、全量重建 | 6–8 天 |
 | P3 实时与通知 | WebSocket、网络/前后台、多账户通知、设备列表 | 4–6 天 |
 | P4 垃圾箱与硬化 | 垃圾箱 UI、7 天清理任务、安全与越权测试、双设备 e2e、监控 | 5–6 天 |
-| 合计 | | **26–34 个工作日** |
+| 合计 | | **28–37 个工作日** |
 
-建议先做垂直切片：**注册登录 + todos push/pull + 删除/完成合并 + 手工同步 + 双设备跑通**（约 6–8 天），再扩展 types/settings/实时/垃圾箱 UI。
+建议先做垂直切片：**注册登录 + todos push/pull + 删除/完成合并 + 手工同步 + 双设备跑通**（约 8–10 天），再扩展 types/settings/实时/垃圾箱 UI。
+
+> 若边学 Spring 边做，P1 实际可能再加 1–2 周。
 
 ---
 
@@ -1063,27 +1124,31 @@ server/
 | 冲突覆盖用户输入 | 数据丢失 | 三方合并 + 字段级 HLC；删除只写 tombstone，不整行覆盖 |
 | 删除与完成互相覆盖 | 结果不可解释 | 字段分离 + 删除优先 + 完成保留 + 专项测试 |
 | 垃圾箱过期误删 | 用户找不回 | 7 天倒计时 + 到期前提示 + 永久删除二次确认 |
-| 国内服务器备案/带宽 | 无法访问或慢 | 提前备案；香港节点兜底；静态资源走 CDN |
-| 自建认证被撞库 | 账户被盗 | Argon2id + 限流 + 失败锁定 + 强密码规则 |
+| MySQL 无部分唯一索引 | 垃圾箱类型挡住新建 | 删除时改写 name + 恢复时还原 |
+| MySQL seq 乱序提交 | 客户端漏拉 | `user_sync_state` 行锁，提交顺序 = seq 顺序 |
+| Spring Security 配置错误 | 接口裸奔或全部 401 | 集成测试覆盖「无 token / 过期 / 越权」 |
+| 自建认证被撞库 | 账户被盗 | BCrypt + 限流 + 失败锁定 + 强密码规则 |
 | 本地闹钟无法实时撤销 | 过期提醒 | v1 说明最终一致；Phase 2 FCM |
 | 多账户/游客迁移复杂 | 数据串/丢失 | 单活跃账户；新账户导入；已有账户不自动合并 |
 | 类型树成环/重名 | 数据异常 | 服务端校验 + 客户端回退 + 唯一索引 |
 | 硬删除改软删除回归 | 列表/统计/索引错 | schema 测试 + 全查询审查 + 垃圾箱独立用例 |
 | outbox 重复/乱序 | 重复数据 | op_id 幂等 + 单飞 + 服务端事务 |
 | 后台不同步 | 实时性不达预期 | 明确「前台实时、后台最终一致」；可选 FCM |
+| 边学 Spring 边做 | 工期拉长 | 先垂直切片；JPA/Redis 等非必需组件后置 |
 
 ---
 
 ## 17. 决策记录与待确认
 
-### 17.1 已确认（2026-12-09）
+### 17.1 已确认
 
-| 项 | 决策 |
-|---|---|
-| 后端 | 国内服务器自建（Node.js + PostgreSQL + WebSocket） |
-| 登录 | 账户名 + 密码，账户入库，密码只存哈希 |
-| 删除 | 字段级 tombstone，进垃圾箱保留 7 天，可恢复 |
-| 删除 vs 完成 | 删除优先展示、完成记录保留，两者不互相覆盖 |
+| 项 | 决策 | 日期 |
+|---|---|---|
+| 部署 | 国内服务器 | 2026-12-09 |
+| 登录 | 账户名 + 密码，账户入库，密码只存哈希 | 2026-12-09 |
+| 删除 | 字段级 tombstone，进垃圾箱保留 7 天，可恢复 | 2026-12-09 |
+| 删除 vs 完成 | 删除优先展示、完成记录保留，两者不互相覆盖 | 2026-12-09 |
+| 后端技术栈 | Java 21 + Spring Boot 3 + MySQL 8 + WebSocket | 2026-12-09 |
 
 ### 17.2 待确认
 
@@ -1096,7 +1161,7 @@ server/
 
 ### 17.3 建议默认
 
-国内自建 + 账户密码 + 7 天垃圾箱 + 删除优先/完成保留 + 新账户导入/已有账户仅云端 + v1 不做 FCM + 单活跃账户 + sort_mode 同步。
+国内自建 + Java/Spring/MySQL + 账户密码 + 7 天垃圾箱 + 删除优先/完成保留 + 新账户导入/已有账户仅云端 + v1 不做 FCM + 单活跃账户 + sort_mode 同步。
 
 ---
 
@@ -1109,7 +1174,7 @@ sequenceDiagram
   participant U as User
   participant A as App
   participant S as Auth API
-  participant B as Postgres
+  participant B as MySQL
   U->>A: 输入账户名 + 密码
   A->>S: POST /auth/register 或 /auth/login
   S->>B: 校验 Argon2id / 写入 users
@@ -1127,7 +1192,7 @@ sequenceDiagram
 sequenceDiagram
   participant A as Device A
   participant L as A Local DB
-  participant B as Postgres
+  participant B as MySQL
   participant R as WebSocket
   participant C as Device B
   A->>L: 写 todo + outbox
@@ -1146,7 +1211,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   participant A as Device A
-  participant B as Postgres
+  participant B as MySQL
   A->>B: push(op, base=5)
   B-->>A: conflict, current(revision=6)
   A->>A: shadow/base 5 + local + remote 6 三方合并
@@ -1158,10 +1223,10 @@ sequenceDiagram
 
 ## 19. 代码层改造清单（供排期）
 
-- [ ] `server/` 工程：Fastify + Postgres + 迁移 + Docker Compose
-- [ ] `server/auth`：注册/登录/刷新/登出、Argon2id、限流
-- [ ] `server/sync`：push / changes / snapshot、事务、幂等
-- [ ] `server/ws`：订阅、鉴权、断线
+- [ ] `server/pom.xml` + Spring Boot 骨架 + Docker Compose + Flyway
+- [ ] `server/auth`：注册/登录/刷新/登出、BCrypt、JWT Filter、限流
+- [ ] `server/sync`：push / changes / snapshot、事务、幂等、seq 分配
+- [ ] `server/ws`：Spring WebSocket Handler、鉴权、断线
 - [ ] `server/jobs`：7 天垃圾箱清理、purge 记录
 - [ ] `src/sync/clock.ts` HLC + 单元测试
 - [ ] `src/sync/merge.ts` 三方合并（含删除 vs 完成）+ 测试
