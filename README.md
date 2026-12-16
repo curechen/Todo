@@ -205,6 +205,8 @@ npm run typecheck
 
 - 需求文档：[doc/guide.md](doc/guide.md)
 - 技术方案：[doc/tech-plan.md](doc/tech-plan.md)
+- 多设备同步方案：[doc/sync-tech-plan.md](doc/sync-tech-plan.md)
+- 同步服务端（P1 已跑通）：[server/README.md](server/README.md)
 
 ## 目录
 
@@ -215,4 +217,6 @@ src/
   db/         SQLite / Drizzle / 迁移 / seed
   lib/        常量与工具
   theme/      颜色、间距、字号
+server/       同步服务端（Spring Boot + MyBatis + MySQL）
+scripts/      构建脚本 / 开发 MySQL 管理
 ```
