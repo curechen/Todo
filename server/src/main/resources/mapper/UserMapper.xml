@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.curechen.todo.auth.mapper.UserMapper">
+
+  <insert id="insert">
+    INSERT INTO users (id, username, username_lower, password_hash, email, email_lower,
+                       status, created_at, updated_at)
+    VALUES (#{u.id}, #{u.username}, #{u.usernameLower}, #{u.passwordHash}, #{u.email}, #{u.emailLower},
+            #{u.status}, #{u.createdAt}, #{u.updatedAt})
+  </insert>
+
+  <select id="findByUsernameLower" resultType="map">
+    SELECT id, username, username_lower AS usernameLower, password_hash AS passwordHash,
+           email, status, created_at AS createdAt
+    FROM users
+    WHERE username_lower = #{usernameLower}
+  </select>
+
+  <select id="findById" resultType="map">
+    SELECT id, username, status
+    FROM users
+    WHERE id = #{id}
+  </select>
+
+  <update id="updateLastLogin">
+    UPDATE users
+    SET last_login_at = #{now}, updated_at = #{now}
+    WHERE id = #{id}
+  </update>
+</mapper>

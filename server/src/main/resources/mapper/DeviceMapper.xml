@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.curechen.todo.auth.mapper.DeviceMapper">
+
+  <insert id="upsert">
+    INSERT INTO devices (id, user_id, name, platform, last_seen_at, created_at)
+    VALUES (#{d.id}, #{d.userId}, #{d.name}, #{d.platform}, #{d.lastSeenAt}, #{d.createdAt})
+    ON DUPLICATE KEY UPDATE
+      name = VALUES(name),
+      last_seen_at = VALUES(last_seen_at)
+  </insert>
+</mapper>

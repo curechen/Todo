@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.curechen.todo.sync.mapper.SyncOpsMapper">
+
+  <select id="exists" resultType="java.lang.Integer">
+    SELECT 1
+    FROM sync_ops
+    WHERE user_id = #{userId} AND op_id = #{opId}
+    LIMIT 1
+  </select>
+
+  <insert id="insertIgnore">
+    INSERT IGNORE INTO sync_ops (user_id, op_id, applied_at)
+    VALUES (#{userId}, #{opId}, #{now})
+  </insert>
+</mapper>

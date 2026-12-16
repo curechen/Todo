@@ -46,6 +46,11 @@ yarn-error.*
 .android-sdk/
 .gradle/
 artifacts/
+.mysql/
+.m2/
+
+# server build output
+server/target/
 
 # coverage
 coverage/

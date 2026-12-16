@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.curechen.todo.sync.mapper.TodoMapper">
+
+  <sql id="cols">
+    id, name, type_id AS typeId, priority, due_at AS dueAt, detail,
+    completed_at AS completedAt, created_at AS createdAt, updated_at AS updatedAt,
+    deleted_at AS deletedAt, delete_batch_id AS deleteBatchId, revision,
+    content_hlc AS contentHlc, completed_hlc AS completedHlc, deleted_hlc AS deletedHlc,
+    updated_hlc AS updatedHlc, updated_by AS updatedBy
+  </sql>
+
+  <select id="findByPk" resultType="map">
+    SELECT <include refid="cols"/>
+    FROM todos
+    WHERE user_id = #{userId} AND id = #{id}
+  </select>
+
+  <insert id="insert">
+    INSERT INTO todos (user_id, id, name, type_id, priority, due_at, detail,
+                       completed_at, created_at, updated_at, deleted_at, delete_batch_id,
+                       revision, content_hlc, completed_hlc, deleted_hlc, updated_hlc, updated_by)
+    VALUES (#{r.userId}, #{r.id}, #{r.name}, #{r.typeId}, #{r.priority}, #{r.dueAt}, #{r.detail},
+            #{r.completedAt}, #{r.createdAt}, #{r.updatedAt}, #{r.deletedAt}, #{r.deleteBatchId},
+            #{r.revision}, #{r.contentHlc}, #{r.completedHlc}, #{r.deletedHlc}, #{r.updatedHlc}, #{r.updatedBy})
+  </insert>
+
+  <update id="casUpdate">
+    UPDATE todos
+    SET name = #{r.name}, type_id = #{r.typeId}, priority = #{r.priority}, due_at = #{r.dueAt},
+        detail = #{r.detail}, completed_at = #{r.completedAt}, updated_at = #{r.updatedAt},
+        deleted_at = #{r.deletedAt}, delete_batch_id = #{r.deleteBatchId},
+        revision = #{r.revision}, content_hlc = #{r.contentHlc}, completed_hlc = #{r.completedHlc},
+        deleted_hlc = #{r.deletedHlc}, updated_hlc = #{r.updatedHlc}, updated_by = #{r.updatedBy}
+    WHERE user_id = #{userId} AND id = #{r.id} AND revision = #{baseRevision}
+  </update>
+
+  <select id="listPage" resultType="map">
+    SELECT <include refid="cols"/>
+    FROM todos
+    WHERE user_id = #{userId}
+    <if test="afterId != null">AND id &gt; #{afterId}</if>
+    ORDER BY id
+    LIMIT #{limit}
+  </select>
+</mapper>

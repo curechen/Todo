@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.curechen.todo.sync.mapper.TypeMapper">
+
+  <sql id="cols">
+    id, parent_id AS parentId, name, icon, sort_order AS sortOrder,
+    created_at AS createdAt, updated_at AS updatedAt, deleted_at AS deletedAt,
+    delete_batch_id AS deleteBatchId, revision, content_hlc AS contentHlc,
+    deleted_hlc AS deletedHlc, updated_hlc AS updatedHlc, updated_by AS updatedBy
+  </sql>
+
+  <select id="findByPk" resultType="map">
+    SELECT <include refid="cols"/>
+    FROM types
+    WHERE user_id = #{userId} AND id = #{id}
+  </select>
+
+  <select id="findLiveByName" resultType="map">
+    SELECT id
+    FROM types
+    WHERE user_id = #{userId} AND parent_key = #{parentKey} AND name = #{name}
+      AND deleted_at IS NULL AND id != #{excludeId}
+    LIMIT 1
+  </select>
+
+  <insert id="insert">
+    INSERT INTO types (user_id, id, parent_id, name, icon, sort_order,
+                       created_at, updated_at, deleted_at, delete_batch_id,
+                       revision, content_hlc, deleted_hlc, updated_hlc, updated_by)
+    VALUES (#{r.userId}, #{r.id}, #{r.parentId}, #{r.name}, #{r.icon}, #{r.sortOrder},
+            #{r.createdAt}, #{r.updatedAt}, #{r.deletedAt}, #{r.deleteBatchId},
+            #{r.revision}, #{r.contentHlc}, #{r.deletedHlc}, #{r.updatedHlc}, #{r.updatedBy})
+  </insert>
+
+  <update id="casUpdate">
+    UPDATE types
+    SET parent_id = #{r.parentId}, name = #{r.name}, icon = #{r.icon}, sort_order = #{r.sortOrder},
+        updated_at = #{r.updatedAt}, deleted_at = #{r.deletedAt}, delete_batch_id = #{r.deleteBatchId},
+        revision = #{r.revision}, content_hlc = #{r.contentHlc}, deleted_hlc = #{r.deletedHlc},
+        updated_hlc = #{r.updatedHlc}, updated_by = #{r.updatedBy}
+    WHERE user_id = #{userId} AND id = #{r.id} AND revision = #{baseRevision}
+  </update>
+
+  <select id="listPage" resultType="map">
+    SELECT <include refid="cols"/>
+    FROM types
+    WHERE user_id = #{userId}
+    <if test="afterId != null">AND id &gt; #{afterId}</if>
+    ORDER BY id
+    LIMIT #{limit}
+  </select>
+</mapper>

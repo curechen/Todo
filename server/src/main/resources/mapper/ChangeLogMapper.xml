@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.curechen.todo.sync.mapper.ChangeLogMapper">
+
+  <insert id="insertBatch">
+    INSERT INTO sync_changes (user_id, seq, entity, entity_id, op, revision, payload, device_id, changed_at)
+    VALUES
+    <foreach collection="list" item="c" separator=",">
+      (#{c.userId}, #{c.seq}, #{c.entity}, #{c.entityId}, #{c.op},
+       #{c.revision}, #{c.payload}, #{c.deviceId}, #{c.changedAt})
+    </foreach>
+  </insert>
+
+  <select id="listAfter" resultType="map">
+    SELECT seq, entity, entity_id AS entityId, op, revision, payload,
+           device_id AS deviceId, changed_at AS changedAt
+    FROM sync_changes
+    WHERE user_id = #{userId} AND seq &gt; #{afterSeq}
+    ORDER BY seq
+    LIMIT #{limit}
+  </select>
+</mapper>

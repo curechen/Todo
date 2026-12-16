@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.curechen.todo.sync.mapper.SettingMapper">
+
+  <sql id="cols">
+    `key`, `value`, updated_at AS updatedAt, revision,
+    content_hlc AS contentHlc, updated_hlc AS updatedHlc, updated_by AS updatedBy
+  </sql>
+
+  <select id="findByPk" resultType="map">
+    SELECT <include refid="cols"/>
+    FROM settings
+    WHERE user_id = #{userId} AND `key` = #{id}
+  </select>
+
+  <insert id="insert">
+    INSERT INTO settings (user_id, `key`, `value`, updated_at, revision, content_hlc, updated_hlc, updated_by)
+    VALUES (#{r.userId}, #{r.key}, #{r.value}, #{r.updatedAt}, #{r.revision},
+            #{r.contentHlc}, #{r.updatedHlc}, #{r.updatedBy})
+  </insert>
+
+  <update id="casUpdate">
+    UPDATE settings
+    SET `value` = #{r.value}, updated_at = #{r.updatedAt}, revision = #{r.revision},
+        content_hlc = #{r.contentHlc}, updated_hlc = #{r.updatedHlc}, updated_by = #{r.updatedBy}
+    WHERE user_id = #{userId} AND `key` = #{r.key} AND revision = #{baseRevision}
+  </update>
+
+  <select id="listPage" resultType="map">
+    SELECT <include refid="cols"/>
+    FROM settings
+    WHERE user_id = #{userId}
+    <if test="afterId != null">AND `key` &gt; #{afterId}</if>
+    ORDER BY `key`
+    LIMIT #{limit}
+  </select>
+</mapper>
