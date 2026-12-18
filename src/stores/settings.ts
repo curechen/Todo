@@ -7,6 +7,7 @@ interface SettingsState {
   sortMode: SortMode;
   loaded: boolean;
   load: () => Promise<void>;
+  reload: () => Promise<void>;
   setSortMode: (mode: SortMode) => Promise<void>;
 }
 
@@ -16,16 +17,20 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   load: async () => {
     if (get().loaded) return;
+    await get().reload();
+  },
 
+  /** 强制重新读取当前数据库的设置（切换账户后必须调用）。 */
+  reload: async () => {
     try {
       const value = await getSetting('sort_mode');
       if (isSortMode(value)) {
         set({ sortMode: value, loaded: true });
       } else {
-        set({ loaded: true });
+        set({ sortMode: DEFAULT_SORT_MODE, loaded: true });
       }
     } catch {
-      set({ loaded: true });
+      set({ sortMode: DEFAULT_SORT_MODE, loaded: true });
     }
   },
 

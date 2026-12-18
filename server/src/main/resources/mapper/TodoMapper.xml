@@ -35,6 +35,14 @@
     WHERE user_id = #{userId} AND id = #{r.id} AND revision = #{baseRevision}
   </update>
 
+  <delete id="delete">
+    DELETE FROM todos WHERE user_id = #{userId} AND id = #{id}
+  </delete>
+
+  <select id="countByType" resultType="int">
+    SELECT COUNT(*) FROM todos WHERE user_id = #{userId} AND type_id = #{typeId}
+  </select>
+
   <select id="listPage" resultType="map">
     SELECT <include refid="cols"/>
     FROM todos

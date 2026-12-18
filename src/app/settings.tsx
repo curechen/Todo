@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Clock,
   Trash2,
+  UserRound,
 } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -25,6 +26,7 @@ import { PageHeader } from '@/components/ui/PageHeader';
 import { Screen } from '@/components/ui/Screen';
 import { getSetting, setSetting } from '@/db';
 import { APP_VERSION } from '@/lib/app';
+import { formatSyncStatus } from '@/lib/sync-status';
 import {
   getExactAlarmPermission,
   getNotificationPermission,
@@ -36,6 +38,8 @@ import {
   type NotificationPermission,
 } from '@/notifications/permissions';
 import { cancelAllReminders, reconcileNotifications } from '@/notifications/scheduler';
+import { useAccountStore } from '@/stores/account';
+import { useSyncStore } from '@/stores/sync';
 import { colors, radius, spacing, typography } from '@/theme';
 
 type PermissionState<T> = T | 'loading';
@@ -98,6 +102,9 @@ function PermissionRow({
 /** 设置页：提醒时间、系统权限、垃圾箱入口与版本信息。 */
 export default function SettingsScreen() {
   const router = useRouter();
+  const userId = useAccountStore((state) => state.userId);
+  const username = useAccountStore((state) => state.username);
+  const syncState = useSyncStore();
 
   const [remindersEnabled, setRemindersEnabled] = useState(true);
   const [summaryTime, setSummaryTime] = useState('10:00');
@@ -303,6 +310,12 @@ export default function SettingsScreen() {
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>数据</Text>
           <View style={styles.card}>
+            <ActionRow
+              description={userId ? formatSyncStatus(syncState) : '开启多设备同步'}
+              icon={UserRound}
+              onPress={() => router.push(userId ? '/account' : '/account/login')}
+              title={userId ? `账户：${username ?? ''}` : '登录 / 注册'}
+            />
             <ActionRow
               description="已删除的待办和类型保留 7 天，可恢复"
               icon={Trash2}

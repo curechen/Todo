@@ -41,6 +41,14 @@
     WHERE user_id = #{userId} AND id = #{r.id} AND revision = #{baseRevision}
   </update>
 
+  <delete id="delete">
+    DELETE FROM types WHERE user_id = #{userId} AND id = #{id}
+  </delete>
+
+  <select id="countChildren" resultType="int">
+    SELECT COUNT(*) FROM types WHERE user_id = #{userId} AND parent_id = #{id}
+  </select>
+
   <select id="listPage" resultType="map">
     SELECT <include refid="cols"/>
     FROM types

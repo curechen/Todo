@@ -21,6 +21,10 @@ public interface TypeMapper {
                 @Param("r") Map<String, Object> row,
                 @Param("baseRevision") long baseRevision);
 
+  int delete(@Param("userId") String userId, @Param("id") String id);
+
+  int countChildren(@Param("userId") String userId, @Param("id") String id);
+
   List<Map<String, Object>> listPage(@Param("userId") String userId,
                                      @Param("afterId") String afterId,
                                      @Param("limit") int limit);

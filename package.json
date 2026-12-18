@@ -1,6 +1,6 @@
 {
   "name": "xiaochen-todo",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "小陈待办 - 本地待办事项 App",
   "main": "index.js",
   "dependencies": {
@@ -16,6 +16,7 @@
     "expo-haptics": "~58.0.7",
     "expo-linking": "~58.0.14",
     "expo-router": "~58.0.25",
+    "expo-secure-store": "~58.0.4",
     "expo-splash-screen": "~58.0.11",
     "expo-sqlite": "~58.0.13",
     "expo-status-bar": "~58.0.4",

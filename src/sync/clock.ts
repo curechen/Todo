@@ -1,7 +1,7 @@
 import { getSqlite } from '@/db/client';
-import { newId } from '@/lib/ids';
 
 import { advanceHlcState, formatHlc } from './hlc';
+import { getOrCreateDeviceId } from './secure-storage';
 
 const DEVICE_ID_KEY = 'device_id';
 const HLC_STATE_KEY = 'hlc_state';
@@ -16,27 +16,22 @@ let lastPhysical = 0;
 let counter = 0;
 
 /**
- * 初始化同步时钟：首次启动生成 device_id 并存入 sync_meta，同时恢复上次的 HLC 状态。
- * 必须在 bootstrap 中、任何写操作之前调用一次。
+ * 初始化同步时钟：从 SecureStore 取全局设备 id，并恢复当前数据库的 HLC 状态。
+ * 切换数据库后需要重新调用；每次调用都会先清零内存状态，避免把上一个库的时钟带过来。
  */
 export async function initSyncClock(): Promise<void> {
   const database = getSqlite();
+  lastPhysical = 0;
+  counter = 0;
 
-  const deviceRow = await database.getFirstAsync<{ value: string }>(
-    'SELECT value FROM sync_meta WHERE key = ?;',
-    DEVICE_ID_KEY
-  );
-
-  let deviceId = deviceRow?.value;
-  if (!deviceId) {
-    deviceId = newId();
-    await database.runAsync(
-      'INSERT INTO sync_meta (key, value) VALUES (?, ?);',
-      DEVICE_ID_KEY,
-      deviceId
-    );
-  }
+  const deviceId = await getOrCreateDeviceId();
   deviceShort = deviceId.replace(/-/g, '').slice(0, 8);
+  await database.runAsync(
+    `INSERT INTO sync_meta (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value;`,
+    DEVICE_ID_KEY,
+    deviceId
+  );
 
   const stateRow = await database.getFirstAsync<{ value: string }>(
     'SELECT value FROM sync_meta WHERE key = ?;',
@@ -49,23 +44,45 @@ export async function initSyncClock(): Promise<void> {
   }
 }
 
-/**
- * 生成下一个 HLC 并持久化时钟状态。
- * 同一毫秒内多次写入会递增计数；设备时钟被调回时仍保证新值大于旧值。
- * 需要在一个写事务里调用时，此处的 sync_meta 更新会加入同一个事务。
- */
-export async function nextHlc(): Promise<string> {
-  const next = advanceHlcState({ physical: lastPhysical, counter }, Date.now());
-  lastPhysical = next.physical;
-  counter = next.counter;
-
-  const hlc = formatHlc(lastPhysical, counter, deviceShort);
+/** 把当前 HLC 状态写回 sync_meta（应用远端 HLC 后调用，避免下次启动丢失）。 */
+export async function persistClockState(): Promise<void> {
   await getSqlite().runAsync(
     `INSERT INTO sync_meta (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value;`,
     HLC_STATE_KEY,
     `${lastPhysical}:${counter}`
   );
+}
 
-  return hlc;
+/**
+ * 生成下一个 HLC 并持久化时钟状态。
+ * 同一毫秒内多次写入会递增计数；设备时钟被调回时仍保证新值大于旧值。
+ */
+export async function nextHlc(): Promise<string> {
+  const next = advanceHlcState({ physical: lastPhysical, counter }, Date.now());
+  lastPhysical = next.physical;
+  counter = next.counter;
+
+  await persistClockState();
+  return formatHlc(lastPhysical, counter, deviceShort);
+}
+
+/**
+ * 观察远端行的 HLC：把本地时钟推进到不小于远端的值。
+ * 否则远端设备时钟更快时，本地后续写入的 HLC 可能比远端旧，服务端合并会丢掉本地修改。
+ */
+export function observeHlc(hlc: string | null | undefined): void {
+  if (!hlc) return;
+
+  const [physicalPart, counterPart] = hlc.split('-');
+  const physical = Number(physicalPart);
+  const count = Number(counterPart);
+  if (!Number.isFinite(physical) || !Number.isFinite(count)) return;
+
+  if (physical > lastPhysical) {
+    lastPhysical = physical;
+    counter = count;
+  } else if (physical === lastPhysical && count > counter) {
+    counter = count;
+  }
 }

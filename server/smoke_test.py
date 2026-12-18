@@ -240,6 +240,72 @@ def main():
            content=hlc(now + 6100, 1, "deviceA0"))])
     check("设备级设置拒绝 400", status == 400, str(res))
 
+    print("== purge 永久删除 ==")
+    purge_todo = str(uuid.uuid4())
+    status, res = push(token, dev_a, [
+        op("todo", purge_todo, "upsert", 0,
+           {"name": "待 purge", "typeId": "preset-company", "priority": 3,
+            "dueAt": None, "detail": "", "createdAt": now, "completedAt": None},
+           content=hlc(now + 6200, 1, "deviceA0"))])
+    purge_rev = res["results"][0]["revision"]
+    check("purge 前新建 todo", res["results"][0]["status"] == "applied", str(res))
+    status, res = push(token, dev_a, [
+        op("todo", purge_todo, "delete", purge_rev,
+           {"deletedAt": now + 6300}, deleted=hlc(now + 6300, 1, "deviceA0"))])
+    purge_rev = res["results"][0]["revision"]
+    check("purge 前软删除 todo", res["results"][0]["status"] == "applied", str(res))
+    status, res = push(token, dev_a, [
+        op("todo", purge_todo, "purge", purge_rev,
+           {"deletedAt": now + 6300}, deleted=hlc(now + 6300, 1, "deviceA0"))])
+    check("todo purge applied", res["results"][0]["status"] == "applied"
+          and res["results"][0]["revision"] == purge_rev + 1, str(res))
+    status, snap = req("GET", "/sync/snapshot?entity=todo", token=token)
+    check("purge 后快照无此 todo", all(r["id"] != purge_todo for r in snap["rows"]), str(snap))
+    status, changes = req("GET",
+                          f"/sync/changes?after_seq={res['latestSeq'] - 1}&limit=10",
+                          token=token)
+    check("purge 写入 change log", any(c["op"] == "purge" and c["entityId"] == purge_todo
+                                     for c in changes["changes"]), str(changes))
+
+    purge_type = str(uuid.uuid4())
+    purge_child = str(uuid.uuid4())
+    status, res = push(token, dev_a, [
+        op("type", purge_type, "upsert", 0,
+           {"parentId": None, "name": f"purge-{suffix}", "icon": "folder", "sortOrder": 20},
+           content=hlc(now + 6400, 1, "deviceA0"))])
+    purge_type_rev = res["results"][0]["revision"]
+    status, res = push(token, dev_a, [
+        op("type", purge_child, "upsert", 0,
+           {"parentId": purge_type, "name": f"purge-child-{suffix}", "icon": "folder",
+            "sortOrder": 0},
+           content=hlc(now + 6450, 1, "deviceA0"))])
+    purge_child_rev = res["results"][0]["revision"]
+    status, res = push(token, dev_a, [
+        op("type", purge_type, "delete", purge_type_rev,
+           {"deletedAt": now + 6500}, deleted=hlc(now + 6500, 1, "deviceA0")),
+        op("type", purge_child, "delete", purge_child_rev,
+           {"deletedAt": now + 6500}, deleted=hlc(now + 6500, 1, "deviceA0"))])
+    purge_type_rev = res["results"][0]["revision"]
+    purge_child_rev = res["results"][1]["revision"]
+    check("purge 前软删除类型子树", res["results"][0]["status"] == "applied"
+          and res["results"][1]["status"] == "applied", str(res))
+    status, res = push(token, dev_a, [
+        op("type", purge_type, "purge", purge_type_rev,
+           {"deletedAt": now + 6500}, deleted=hlc(now + 6500, 1, "deviceA0"))])
+    check("父类型仍有子类型时拒绝 purge", res["results"][0]["status"] == "error"
+          and res["results"][0]["code"] == "has_children", str(res))
+    status, res = push(token, dev_a, [
+        op("type", purge_child, "purge", purge_child_rev,
+           {"deletedAt": now + 6500}, deleted=hlc(now + 6500, 1, "deviceA0"))])
+    check("子类型 purge applied", res["results"][0]["status"] == "applied", str(res))
+    status, res = push(token, dev_a, [
+        op("type", purge_type, "purge", purge_type_rev,
+           {"deletedAt": now + 6500}, deleted=hlc(now + 6500, 1, "deviceA0"))])
+    check("父类型 purge applied", res["results"][0]["status"] == "applied", str(res))
+    status, snap = req("GET", "/sync/snapshot?entity=type", token=token)
+    check("purge 后快照无这两个类型",
+          all(r["id"] not in (purge_type, purge_child) for r in snap["rows"]), str(snap))
+
     print("== refresh 旋转 / 重用检测 / 登出 ==")
     status, refreshed = req("POST", "/auth/refresh", {"refreshToken": refresh})
     check("refresh 200", status == 200 and refreshed.get("accessToken"), str(refreshed))

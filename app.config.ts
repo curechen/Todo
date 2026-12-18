@@ -14,7 +14,7 @@ const config: ExpoConfig = {
   name: '小陈待办',
   slug: 'xiaochen-todo',
   description: '小陈待办 - 本地待办事项 App',
-  version: '0.6.0',
+  version: '0.7.0',
   orientation: 'portrait',
   scheme: 'todoapp',
   userInterfaceStyle: 'light',
@@ -25,7 +25,7 @@ const config: ExpoConfig = {
   },
   android: {
     package: 'com.curechen.todo',
-    versionCode: 8,
+    versionCode: 9,
     permissions: [
       'android.permission.POST_NOTIFICATIONS',
       'android.permission.SCHEDULE_EXACT_ALARM',
@@ -45,6 +45,7 @@ const config: ExpoConfig = {
   plugins: [
     'expo-router',
     'expo-sqlite',
+    'expo-secure-store',
     '@react-native-community/datetimepicker',
     [
       'expo-splash-screen',
@@ -61,6 +62,8 @@ const config: ExpoConfig = {
         android: {
           minSdkVersion: 31,
           extraProguardRules: EXTRA_PROGUARD_RULES,
+          // 本地开发服务走 http://10.0.2.2:8080；生产切 HTTPS 后应关闭明文流量。
+          usesCleartextTraffic: true,
         },
       },
     ],

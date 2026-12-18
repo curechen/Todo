@@ -149,7 +149,7 @@ QA 已验证：
 - 软删除与垃圾箱：删除只写 tombstone（保留完成状态）；类型子树共用一个 `delete_batch_id` 整批进出垃圾箱；删除时名称按服务端约定追加分隔符，恢复自动还原，重名自动加「（已恢复）」
 - 垃圾箱页面：从「我的 → 垃圾箱」或「设置 → 数据 → 垃圾箱」进入；显示删除时间、剩余天数、到期前 24 小时提醒；支持恢复单条 / 整批、永久删除、清空垃圾箱（均二次确认）
 - 7 天本地清理：启动和打开垃圾箱时清理过期项；删除 / 恢复后通知自动重排（已删除 todo 不再参与排程）
-- 永久删除 / 过期清理会写入 `purge` outbox；服务端 P1 的 push 目前尚未接受 `purge`，P4 补上后再开启同步
+- 永久删除 / 过期清理会写入 `purge` outbox（服务端对 `purge` 的支持在 0.7.0 补齐）
 - 版本 0.6.0（versionCode 8）
 
 同步 P0 已验证：
@@ -158,6 +158,37 @@ QA 已验证：
 - 从 0.5.1 覆盖升级：旧类型 / 待办 / 已完成数据保留，schema v2 迁移成功，旧行补 HLC，outbox 为空
 - 全新安装：4 个预置类型 + 5 个默认设置带 HLC，`device_id` / HLC 状态落库
 - 模拟器流程：待办删除 → 垃圾箱（剩余 7 天）→ 恢复；类型子树删除（4 个类型 + 1 条待办）→ 整批恢复；重名恢复自动加「（已恢复）」；父类型在垃圾箱时恢复子类型会挂到根；所属类型在垃圾箱时恢复待办被拒绝并提示；永久删除单条 / 清空垃圾箱 / 8 天前过期项自动清理；新建待办与滑动完成写入对应 outbox 与 HLC
+
+**同步 P1：登录 + 账户库 + 同步核心（0.7.0，已完成）**
+
+- 登录 / 注册页：账户名 + 密码（注册可填邮箱）；服务器地址可在页内修改（默认 `http://10.0.2.2:8080`，模拟器访问宿主机）；token 存 expo-secure-store，密码不落本地
+- 账户库：每个 userId 一个 `xiaochen-todo-<userId>.db`；登录 / 注册后切库，启动时按 SecureStore 会话自动打开账户库；退出登录切回游客库，可选「退出并删除本机缓存」
+- 同步引擎：首次 `snapshot` → `push` outbox（≤50 条/批，按 seq 顺序）→ `changes` 增量拉取；applied / conflict / error / not_found 分别处理；冲突时把 baseRevision 改成服务端当前 revision 重试（最多 3 次），由服务端按字段 HLC 合并后再 pull 回本地
+- 自动同步：登录 / 启动 / 回前台 / 本地数据变化（800ms 防抖）；账户页可「立即同步」；同步状态（同步中 / 已同步 / N 条待上传 / 错误）显示在「我的」与账户页
+- HLC：应用远端行的 HLC 后推进本地时钟（observeHlc），避免远端时钟更快时本地写入被服务端合并丢掉
+- 游客合并导入：登录并完成首次同步后，若游客库有 live 待办 / 非预置类型且上次导入后有更新，弹窗询问；类型按「同父同名」复用云端，否则原 id（未被占用）或新 UUID；todo 保留原 id / 内容，云端已存在的跳过；导入后写 guest_import_done / guest_import_at 标记；账户页提供手动入口
+- 服务端补上 `purge`：push 接受 `op=purge`（校验 baseRevision、先 todos 后叶子优先 types、写 purge change log）；客户端永久删除 / 过期清理的 purge 现在可以真正同步
+- 版本 0.7.0（versionCode 9）
+
+同步 P1 已验证：
+
+- 服务端 smoke test 49 项通过（含 purge / has_children / has_todos）
+- 模拟器：注册 ui_sync_01 → 首次快照 4 类型 + 3 设置 → 游客导入提示（1 条待办）→ 合并 → 服务端出现 Guest Task rev1
+- 另一设备（host 脚本）修改 Guest Task + 新建 Remote Task → 账户页立即同步 → 本地拉到 rev2 / rev1
+- 本地滑动完成 → 自动 push → 服务端 completedAt / completedHlc 更新
+- 冲突：host 先改名 Guest Task Host（rev3），本地离线完成（base2）→ 自动重试后服务端 rev4：名称保留 host 的、completedAt 用本地的
+- 强杀重开：SecureStore 会话恢复账户库，数据仍在
+- 退出登录 → 回游客库（游客待办仍在）；再次登录不重复提示导入；「退出并删除本机缓存」删除账户库；重新登录由快照重建
+- 游客自定义类型导入 → 服务端新增 GuestType；类型删除同步到服务端（tombstone + 分隔符名）；垃圾箱永久删除 → 服务端行被 purge 删除
+- 排序设置修改 → 自动 push 到服务端（revision 递增）
+
+已知边界（下一步）：
+
+- 实时：未做 WebSocket，其他设备的修改需要回前台 / 手动同步 / 本地写入触发才拉到（P3）
+- 并发类型重名：服务端返回 name_conflict 时目前记 outbox 错误并 60 秒后重试，尚未做自动改名 / 冲突提示
+- 全量重建（游标超期）目前只 upsert 快照行，不会清理云端已不存在的本地旧行
+- 未做真正的双设备 e2e（本轮用 host 脚本模拟另一设备 + 模拟器验证）
+- 生产环境需 HTTPS；当前 `usesCleartextTraffic` 为本地开发打开
 
 ## 本地运行
 
@@ -170,23 +201,25 @@ npm run start
 
 通知相关功能（P4）需要 development build 和 Android 12+ 真机。
 
+登录同步：先启动 `server/`（MySQL 3307 + Spring Boot 8080，见 [server/README.md](server/README.md)），模拟器默认连 `http://10.0.2.2:8080`；真机在登录页把服务器地址改成电脑局域网 IP（同一 Wi-Fi）。
+
 ## 本地 APK
 
 已生成可侧载的 QA release APK：
 
-- 文件：[artifacts/xiaochen-todo-0.6.0-arm64.apk](artifacts/xiaochen-todo-0.6.0-arm64.apk)
-- 包名：`com.curechen.todo`；版本 0.6.0（versionCode 8）
-- 最低 Android 12（API 31）；`arm64-v8a`；约 39 MB
+- 文件：[artifacts/xiaochen-todo-0.7.0-arm64.apk](artifacts/xiaochen-todo-0.7.0-arm64.apk)
+- 包名：`com.curechen.todo`；版本 0.7.0（versionCode 9）
+- 最低 Android 12（API 31）；`arm64-v8a`；约 40 MB
 - 签名：Android debug keystore（与 0.5.x 同一签名，可直接覆盖升级）
-- SHA-256：`fd8096689676b557091db166dad236e9c000e6e3409bd645d16d079ab8ad6d88`
+- SHA-256：`0ea138168f44c360855e01cdf3c20fe684d8239f7960bf1f946675b0e637f4e4`
 
 安装：
 
 ```bash
-adb install -r artifacts/xiaochen-todo-0.6.0-arm64.apk
+adb install -r artifacts/xiaochen-todo-0.7.0-arm64.apk
 ```
 
-或者把 APK 传到手机，允许“安装未知应用”后点击安装。首次启动会初始化 SQLite 并写入预置类型；「我的」页应显示 4 个类型。P1 列表/新建编辑/滑动完成/筛选排序/删除撤销、P2 类型管理、P3 日历、P4 本地通知、QA 修复、同步 P0（本地基座 + 垃圾箱）都已包含在内。从 0.5.1 直接覆盖安装会保留数据并自动迁移到 schema v2。
+或者把 APK 传到手机，允许“安装未知应用”后点击安装。首次启动会初始化 SQLite 并写入预置类型；「我的」页应显示 4 个类型。P1 列表/新建编辑/滑动完成/筛选排序/删除撤销、P2 类型管理、P3 日历、P4 本地通知、QA 修复、同步 P0（本地基座 + 垃圾箱）、同步 P1（登录 / 账户库 / 同步引擎 / 游客合并导入）都已包含在内。从 0.5.1 / 0.6.0 直接覆盖安装会保留数据并自动迁移。
 
 ### 重新构建
 
@@ -235,7 +268,7 @@ src/
   app/        Expo Router 路由
   components/ UI 组件
   db/         SQLite / Drizzle / 迁移 / seed
-  sync/       HLC / outbox / 同步 payload
+  sync/       HLC / outbox / 同步引擎 / 游客合并导入 / 登录会话
   lib/        常量与工具
   theme/      颜色、间距、字号
 server/       同步服务端（Spring Boot + MyBatis + MySQL）

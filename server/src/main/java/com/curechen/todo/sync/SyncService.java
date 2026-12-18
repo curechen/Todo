@@ -34,7 +34,7 @@ public class SyncService {
   /** 垃圾箱改名分隔符：name + SEP + id，恢复时截断还原。输入禁止该字符。 */
   private static final String SEP = "\u001F";
   private static final Set<String> ENTITIES = Set.of("type", "todo", "setting");
-  private static final Set<String> OPS = Set.of("upsert", "delete", "restore");
+  private static final Set<String> OPS = Set.of("upsert", "delete", "restore", "purge");
   private static final Set<String> DEVICE_ONLY_SETTINGS = Set.of("notification_prompted", "seeded");
 
   public record PushOp(String opId, String entity, String entityId, String op,
@@ -157,8 +157,9 @@ public class SyncService {
       if ("upsert".equals(op.op()) && blank(op.contentHlc())) {
         throw new ApiException(400, "validation_error", at + "upsert 需要 contentHlc");
       }
-      if (("delete".equals(op.op()) || "restore".equals(op.op())) && blank(op.deletedHlc())) {
-        throw new ApiException(400, "validation_error", at + "delete/restore 需要 deletedHlc");
+      if (("delete".equals(op.op()) || "restore".equals(op.op()) || "purge".equals(op.op()))
+          && blank(op.deletedHlc())) {
+        throw new ApiException(400, "validation_error", at + "delete/restore/purge 需要 deletedHlc");
       }
       if ("setting".equals(op.entity())) {
         if (!"upsert".equals(op.op())) {
@@ -209,6 +210,24 @@ public class SyncService {
     long curRev = rev(current);
     if (curRev != op.baseRevision()) {
       results.add(OpResult.conflict(op.opId(), current));
+      return seq;
+    }
+
+    // purge：永久删除已经软删除的行。必须先删 todos、再按叶子优先删 types，
+    // 否则 MySQL 外键（无级联）会拦住删除；调用方（客户端清理任务）按 seq 保证顺序。
+    if ("purge".equals(op.op())) {
+      String code = validatePurge(userId, op.entity(), op.entityId());
+      if (code != null) {
+        results.add(OpResult.error(op.opId(), code));
+        return seq;
+      }
+      Map<String, Object> logged = new HashMap<>(current);
+      logged.put("revision", curRev + 1);
+      deleteRow(userId, op.entity(), op.entityId());
+      syncOpsMapper.insertIgnore(userId, op.opId(), now);
+      seq++;
+      changes.add(changeEntry(userId, seq, op, logged, deviceId, now));
+      results.add(OpResult.applied(op.opId(), curRev + 1));
       return seq;
     }
 
@@ -386,6 +405,19 @@ public class SyncService {
       String typeId = str(merged.get("typeId"));
       if (typeMapper.findByPk(userId, typeId) == null) {
         return "invalid_payload";
+      }
+    }
+    return null;
+  }
+
+  /** purge 前的依赖检查：类型还有子类型或待办时不允许删除，避免外键报错。 */
+  private String validatePurge(String userId, String entity, String entityId) {
+    if ("type".equals(entity)) {
+      if (typeMapper.countChildren(userId, entityId) > 0) {
+        return "has_children";
+      }
+      if (todoMapper.countByType(userId, entityId) > 0) {
+        return "has_todos";
       }
     }
     return null;
@@ -582,6 +614,15 @@ public class SyncService {
       case "setting" -> settingMapper.casUpdate(userId, row, baseRevision);
       default -> 0;
     };
+  }
+
+  /** 按实体删除一行（purge 专用；setting 不支持 purge）。 */
+  private void deleteRow(String userId, String entity, String entityId) {
+    switch (entity) {
+      case "type" -> typeMapper.delete(userId, entityId);
+      case "todo" -> todoMapper.delete(userId, entityId);
+      default -> throw new IllegalStateException("unsupported purge entity: " + entity);
+    }
   }
 
   private Map<String, Object> changeEntry(String userId, long seq, PushOp op,

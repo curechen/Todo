@@ -1,5 +1,15 @@
-export { bootstrapDatabase } from './bootstrap';
-export { getDb, getSqlite } from './client';
+export {
+  accountDatabaseName,
+  bootstrapAccountDatabase,
+  bootstrapGuestDatabase,
+} from './bootstrap';
+export {
+  closeDatabase,
+  getCurrentDatabaseName,
+  getDb,
+  getSqlite,
+  switchDatabase,
+} from './client';
 export { getDashboardStats, getTypeCount } from './queries';
 export type { DashboardStats } from './queries';
 export { getSetting, setSetting } from './settings-repository';

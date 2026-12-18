@@ -1,6 +1,7 @@
 import { nextHlc } from '@/sync/clock';
 import { enqueueOutbox } from '@/sync/outbox';
 import { settingPayload } from '@/sync/payload';
+import { useDataVersion } from '@/stores/data-version';
 
 import { getSqlite } from './client';
 import type { SettingRow } from './schema';
@@ -90,4 +91,7 @@ export async function setSetting(key: string, value: string): Promise<void> {
       deleteBatchId: null,
     });
   });
+
+  // 账户级设置写入 outbox 后要通知同步触发器；设备级设置不触发同步。
+  useDataVersion.getState().bump();
 }

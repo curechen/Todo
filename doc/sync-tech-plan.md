@@ -2,10 +2,10 @@
 
 > 版本：v0.5（草案，待评审）  
 > 日期：2026-12-18  
-> 对应 App：v0.6.0  
+> 对应 App：v0.7.0  
 > 范围：账户体系 + 多设备数据同步 + 实时更新；本文是设计基线
 
-> **实施进度（2026-12-18）**：0.6.0 已落地「同步 P0 本地基座」——schema v2、HLC、outbox、软删除 / 垃圾箱、7 天本地清理；账户与同步尚未开启（登录入口仍隐藏）。详见根 README 的「同步 P0」小节。
+> **实施进度（2026-12-18）**：0.6.0 落地「同步 P0 本地基座」；0.7.0 落地「同步 P1」——登录 / 注册、账户库、SecureStore 会话、SyncEngine（snapshot / push / pull、冲突重排、自动同步）、游客合并导入、服务端 purge。**未做**：WebSocket 实时、并发类型重名自动改名、全量重建清理旧行、真正双设备 e2e。详见根 README 的「同步 P0 / P1」小节。
 
 **版本变更**
 
@@ -277,7 +277,7 @@ v1 建议：
 - 登录成功并完成首次 pull 后，若游客库有数据（非垃圾箱待办 > 0，或存在非预置类型），且该账户尚未导入过：
   - 弹窗：「检测到本机有 N 条待办、M 个类型，是否合并到当前账户？」
   - 主按钮「合并导入」，次按钮「暂不」。
-- 导入成功后在游客库 settings 写 `guest_import_done:<userId>` 和 `guest_import_at`；退出再登录不重复提示。若游客库之后又产生新数据（`updated_at > guest_import_at`），下次登录再提示一次「检测到 N 条新的本机待办」。
+- 导入成功后在游客库 settings 写 `guest_import_done:<userId>` 和 `guest_import_at:<userId>`（按账户区分，避免切换账户后串用标记）；退出再登录不重复提示。若游客库之后又产生新数据（`updated_at > guest_import_at:<userId>`），下次登录再提示一次「检测到 N 条新的本机待办」。
 - 「我的 → 设置」保留「导入本机游客数据」入口，可手动重试；游客库始终保留，不自动删除。
 
 **顺序：先拉云端 → 再合并 → 再 push**
@@ -671,7 +671,7 @@ useDataVersion.getState().bump();
 
 - 同一账户一个 SyncEngine，单飞；所有入口合并为一次 `sync()`。
 - 从 `sync_outbox` 按 `seq` 升序取最多 50 条（保证「先建类型后建待办」「先删待办后删类型」等顺序）。
-- 客户端永久删除 / 过期清理会写 `op = purge`（含最后快照）。**服务端 P1 的 push 目前只接受 upsert / delete / restore，P4 需补 purge 处理**（校验 baseRevision → 先 todos 后 types、叶子类型在前删除 → 写 change log）；补上之前不要开启同步。
+- 客户端永久删除 / 过期清理会写 `op = purge`（含最后快照）；服务端已支持：校验 baseRevision → 先 todos 后 types、叶子类型在前删除 → 写 purge change log（仍有子类型 / 待办时返回 `has_children` / `has_todos`）。
 - 调 `POST /sync/push`（body：`{ device_id, ops[] }`）；每批一个事务。
 - 结果：
   - `applied`：更新本地 revision / server 时间，删除 outbox，更新 shadow。
@@ -686,7 +686,7 @@ useDataVersion.getState().bump();
 - 返回 `changes[] + next_seq + has_more`；客户端逐条在本地事务中应用：
   - 无本地 pending → 直接 upsert / delete / restore / purge。
   - 有本地 pending → 不覆盖，标记冲突，进入 merge；待 push 完成后再拉一次。
-  - 来自本机 `device_id` 的变更可跳过（已本地应用）。
+- 来自本机 `device_id` 的变更也照常应用（服务端合并后的最终行），保证 revision 与合并字段一致。
 - 更新 `sync_shadow`、`last_seq`；整个批次结束后只 bump 一次、通知 reconcile 一次。
 - 若服务端返回 `full_resync_required`（游标超出 30 天日志保留期）→ 全量重建。
 
@@ -1268,7 +1268,7 @@ server/              # Spring Boot，结构见 10.5
 | 阶段 | 内容 | 估算（单人） |
 |---|---|---|
 | P0 本地基座（0.6.0 已完成） | schema v2、软删除/垃圾箱、batch、outbox、shadow、HLC、通知兼容 | 5–6 天 |
-| P1 后端与账户 | Spring Boot 工程、MySQL/Flyway、注册登录/JWT、push/changes/snapshot、账户库、登录 UI | 8–11 天 |
+| P1 后端与账户（0.7.0 已完成） | Spring Boot 工程、MySQL/Flyway、注册登录/JWT、push/changes/snapshot、账户库、登录 UI | 8–11 天 |
 | P2 同步核心 | 游标、幂等、重试、三方合并、删除/完成合并、冲突提示、全量重建 | 6–8 天 |
 | P3 实时与通知 | WebSocket、网络/前后台、多账户通知、设备列表 | 4–6 天 |
 | P4 垃圾箱与硬化 | 垃圾箱 UI、7 天清理任务、安全与越权测试、双设备 e2e、监控 | 5–6 天 |
@@ -1429,20 +1429,20 @@ sequenceDiagram
 - [ ] `server/ws`：Spring WebSocket Handler、鉴权、断线
 - [ ] `server/jobs`：7 天垃圾箱清理、purge 记录
 - [x] `src/sync/clock.ts` HLC + 单元测试
-- [ ] `src/sync/merge.ts` 三方合并（含删除 vs 完成）+ 测试
-- [ ] `src/sync/guest-import.ts` 游客合并导入（类型映射 + todo 上传 + 一次性标记）
+- [ ] `src/sync/merge.ts` 三方合并（含删除 vs 完成）+ 测试 —— 当前依赖服务端字段级 HLC 合并，客户端只做冲突重排
+- [x] `src/sync/guest-import.ts` 游客合并导入（类型映射 + todo 上传 + 一次性标记）
 - [x] `src/db/migrations.ts` v2：同步列/表、垃圾箱索引
-- [ ] `src/db/client.ts` 账户库工厂 + 关闭/切换
-- [ ] `src/db/bootstrap.ts` 游客/账户启动策略 + 会话恢复
+- [x] `src/db/client.ts` 账户库工厂 + 关闭/切换
+- [x] `src/db/bootstrap.ts` 游客/账户启动策略 + 会话恢复
 - [x] `src/db/*repository.ts` 软删除、batch、outbox、revision
-- [ ] `src/sync/engine.ts` push/pull/状态机/重试/全量
+- [x] `src/sync/engine.ts` push/pull/状态机/重试/全量（全量重建暂不清理旧行）
 - [ ] `src/sync/realtime.ts` WebSocket 订阅/重连
-- [ ] `src/stores/account.ts` + 登录/注册 UI
-- [ ] `src/stores/sync.ts` + 同步状态 UI
+- [x] `src/stores/account.ts` + 登录/注册 UI
+- [x] `src/stores/sync.ts` + 同步状态 UI
 - [x] `src/app/trash.tsx` 垃圾箱列表/恢复/剩余天数
-- [ ] `server/sync`：push 接受 `purge`（客户端永久删除 / 过期清理已入 outbox）
+- [x] `server/sync`：push 接受 `purge`（客户端永久删除 / 过期清理已入 outbox）
 - [ ] `NotificationBootstrap` 账户切换 + 重排
-- [ ] 设置页账户/设备分组
+- [x] 设置页账户/设备分组（账户入口 + 垃圾箱）
 - [ ] 双设备 e2e 脚本/测试
 - [ ] README / 运维文档
 

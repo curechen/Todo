@@ -13,8 +13,9 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { SnackbarHost } from '@/components/ui/SnackbarHost';
-import { bootstrapDatabase } from '@/db';
 import { NotificationBootstrap } from '@/notifications/NotificationBootstrap';
+import { bootstrapApp } from '@/sync/account';
+import { SyncBootstrap } from '@/sync/SyncBootstrap';
 import { useSettingsStore } from '@/stores/settings';
 import { colors, radius, spacing, typography } from '@/theme';
 
@@ -31,7 +32,7 @@ export default function RootLayout() {
   useEffect(() => {
     let mounted = true;
 
-    bootstrapDatabase()
+    bootstrapApp()
       .then(async () => {
         await useSettingsStore.getState().load();
         if (mounted) setStatus('ready');
@@ -59,7 +60,7 @@ export default function RootLayout() {
     setErrorMessage(null);
     setStatus('loading');
 
-    bootstrapDatabase()
+    bootstrapApp()
       .then(async () => {
         await useSettingsStore.getState().load();
         setStatus('ready');
@@ -106,6 +107,7 @@ export default function RootLayout() {
           }}
         />
         <NotificationBootstrap />
+        <SyncBootstrap />
         <SnackbarHost />
       </SafeAreaProvider>
     </GestureHandlerRootView>
