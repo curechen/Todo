@@ -6,6 +6,7 @@ import {
   Bell,
   ChevronRight,
   Clock,
+  Trash2,
 } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -19,6 +20,7 @@ import {
 } from 'react-native';
 
 import type { IconComponent } from '@/components/ui/types';
+import { ActionRow } from '@/components/ui/ActionRow';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { Screen } from '@/components/ui/Screen';
 import { getSetting, setSetting } from '@/db';
@@ -93,6 +95,7 @@ function PermissionRow({
   );
 }
 
+/** 设置页：提醒时间、系统权限、垃圾箱入口与版本信息。 */
 export default function SettingsScreen() {
   const router = useRouter();
 
@@ -295,6 +298,19 @@ export default function SettingsScreen() {
           <Text style={styles.note}>
             通知权限或精确闹钟权限未授予时，不会发送任何提醒。所有提醒仅在本机处理。
           </Text>
+        </View>
+
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>数据</Text>
+          <View style={styles.card}>
+            <ActionRow
+              description="已删除的待办和类型保留 7 天，可恢复"
+              icon={Trash2}
+              isLast
+              onPress={() => router.push('/trash')}
+              title="垃圾箱"
+            />
+          </View>
         </View>
 
         <Text style={styles.version}>小陈待办 · v{APP_VERSION}</Text>

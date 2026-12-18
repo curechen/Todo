@@ -1,5 +1,5 @@
 import { router } from 'expo-router';
-import { FolderTree, Settings as SettingsIcon } from 'lucide-react-native';
+import { FolderTree, Settings as SettingsIcon, Trash2 } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
 
@@ -7,29 +7,33 @@ import { ActionRow } from '@/components/ui/ActionRow';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { Screen } from '@/components/ui/Screen';
 import { StatCard } from '@/components/ui/StatCard';
-import { getDashboardStats, getTypeCount, type DashboardStats } from '@/db';
+import { getDashboardStats, getTypeCount, listTrashItems, type DashboardStats } from '@/db';
 import { APP_NAME, APP_VERSION } from '@/lib/app';
 import { useDataVersion } from '@/stores/data-version';
 import { colors, radius, spacing, typography } from '@/theme';
 
+/** 我的页：统计、类型管理、垃圾箱与设置入口。 */
 export default function ProfileScreen() {
   const version = useDataVersion((state) => state.version);
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [typeCount, setTypeCount] = useState<number | null>(null);
+  const [trashCount, setTrashCount] = useState<number | null>(null);
 
   useEffect(() => {
     let mounted = true;
 
-    Promise.all([getDashboardStats(), getTypeCount()])
-      .then(([nextStats, nextTypeCount]) => {
+    Promise.all([getDashboardStats(), getTypeCount(), listTrashItems()])
+      .then(([nextStats, nextTypeCount, trashItems]) => {
         if (!mounted) return;
         setStats(nextStats);
         setTypeCount(nextTypeCount);
+        setTrashCount(trashItems.length);
       })
       .catch(() => {
         if (!mounted) return;
         setStats({ total: 0, pending: 0, completed: 0 });
         setTypeCount(0);
+        setTrashCount(0);
       });
 
     return () => {
@@ -38,6 +42,12 @@ export default function ProfileScreen() {
   }, [version]);
 
   const typeDescription = typeCount === null ? '读取中…' : `${typeCount} 个类型`;
+  const trashDescription =
+    trashCount === null
+      ? '读取中…'
+      : trashCount === 0
+        ? '暂无已删除内容'
+        : `${trashCount} 项 · 保留 7 天`;
 
   return (
     <Screen>
@@ -56,6 +66,12 @@ export default function ProfileScreen() {
             icon={FolderTree}
             onPress={() => router.push('/types')}
             title="类型管理"
+          />
+          <ActionRow
+            description={trashDescription}
+            icon={Trash2}
+            onPress={() => router.push('/trash')}
+            title="垃圾箱"
           />
           <ActionRow
             description="提醒与通知"

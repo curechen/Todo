@@ -14,7 +14,7 @@ const config: ExpoConfig = {
   name: '小陈待办',
   slug: 'xiaochen-todo',
   description: '小陈待办 - 本地待办事项 App',
-  version: '0.5.1',
+  version: '0.6.0',
   orientation: 'portrait',
   scheme: 'todoapp',
   userInterfaceStyle: 'light',
@@ -25,7 +25,7 @@ const config: ExpoConfig = {
   },
   android: {
     package: 'com.curechen.todo',
-    versionCode: 7,
+    versionCode: 8,
     permissions: [
       'android.permission.POST_NOTIFICATIONS',
       'android.permission.SCHEDULE_EXACT_ALARM',

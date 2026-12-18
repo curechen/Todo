@@ -141,6 +141,24 @@ QA 已验证：
 - 任一通知/精确闹钟权限缺失时取消全部提醒（硬规则），不做不精确降级
 - 本轮 QA 重点回归了到期提醒链路；每日汇总链路沿用 P4 已验证实现
 
+**同步 P0：本地基座（0.6.0，已完成）**
+
+- SQLite schema v2：types / todos / settings 增加 `deleted_at`、`delete_batch_id`、`revision`、`content_hlc`、`completed_hlc`、`deleted_hlc`、`updated_hlc`、`updated_by`；新增 `sync_meta` / `sync_outbox` / `sync_shadow`
+- 设备 id 与 HLC：`device_id`、HLC 状态持久化在 `sync_meta`，同一毫秒内计数递增，时钟回拨也保持单调；HLC 格式与 Java 端一致
+- 所有本地写操作写入 outbox：待办新建 / 编辑 / 完成 / 取消完成 / 删除 / 恢复、类型新建 / 编辑 / 排序 / 子树删除 / 恢复、账户级设置（提醒开关、汇总时间、排序）；设备级设置（通知提示、seeded）不同步
+- 软删除与垃圾箱：删除只写 tombstone（保留完成状态）；类型子树共用一个 `delete_batch_id` 整批进出垃圾箱；删除时名称按服务端约定追加分隔符，恢复自动还原，重名自动加「（已恢复）」
+- 垃圾箱页面：从「我的 → 垃圾箱」或「设置 → 数据 → 垃圾箱」进入；显示删除时间、剩余天数、到期前 24 小时提醒；支持恢复单条 / 整批、永久删除、清空垃圾箱（均二次确认）
+- 7 天本地清理：启动和打开垃圾箱时清理过期项；删除 / 恢复后通知自动重排（已删除 todo 不再参与排程）
+- 永久删除 / 过期清理会写入 `purge` outbox；服务端 P1 的 push 目前尚未接受 `purge`，P4 补上后再开启同步
+- 版本 0.6.0（versionCode 8）
+
+同步 P0 已验证：
+
+- `npm run typecheck` 通过；`npm run test:sync` 5 项通过（HLC 格式化 / 计数推进 / 溢出 / maxHlc / 软删除名称编码）
+- 从 0.5.1 覆盖升级：旧类型 / 待办 / 已完成数据保留，schema v2 迁移成功，旧行补 HLC，outbox 为空
+- 全新安装：4 个预置类型 + 5 个默认设置带 HLC，`device_id` / HLC 状态落库
+- 模拟器流程：待办删除 → 垃圾箱（剩余 7 天）→ 恢复；类型子树删除（4 个类型 + 1 条待办）→ 整批恢复；重名恢复自动加「（已恢复）」；父类型在垃圾箱时恢复子类型会挂到根；所属类型在垃圾箱时恢复待办被拒绝并提示；永久删除单条 / 清空垃圾箱 / 8 天前过期项自动清理；新建待办与滑动完成写入对应 outbox 与 HLC
+
 ## 本地运行
 
 ```bash
@@ -156,19 +174,19 @@ npm run start
 
 已生成可侧载的 QA release APK：
 
-- 文件：[artifacts/xiaochen-todo-0.5.1-arm64.apk](artifacts/xiaochen-todo-0.5.1-arm64.apk)
-- 包名：`com.curechen.todo`；版本 0.5.1（versionCode 7）
+- 文件：[artifacts/xiaochen-todo-0.6.0-arm64.apk](artifacts/xiaochen-todo-0.6.0-arm64.apk)
+- 包名：`com.curechen.todo`；版本 0.6.0（versionCode 8）
 - 最低 Android 12（API 31）；`arm64-v8a`；约 39 MB
-- 签名：Android debug keystore（与 0.5.0 同一签名，可直接覆盖升级）
-- SHA-256：`b53686e1c2a213a0be3fa0bdf26cbea43e29e87171d62fb8590bff839628494c`
+- 签名：Android debug keystore（与 0.5.x 同一签名，可直接覆盖升级）
+- SHA-256：`fd8096689676b557091db166dad236e9c000e6e3409bd645d16d079ab8ad6d88`
 
 安装：
 
 ```bash
-adb install -r artifacts/xiaochen-todo-0.5.1-arm64.apk
+adb install -r artifacts/xiaochen-todo-0.6.0-arm64.apk
 ```
 
-或者把 APK 传到手机，允许“安装未知应用”后点击安装。首次启动会初始化 SQLite 并写入预置类型；「我的」页应显示 4 个类型。P1 列表/新建编辑/滑动完成/筛选排序/删除撤销、P2 类型管理、P3 日历、P4 本地通知、QA 修复都已包含在内。
+或者把 APK 传到手机，允许“安装未知应用”后点击安装。首次启动会初始化 SQLite 并写入预置类型；「我的」页应显示 4 个类型。P1 列表/新建编辑/滑动完成/筛选排序/删除撤销、P2 类型管理、P3 日历、P4 本地通知、QA 修复、同步 P0（本地基座 + 垃圾箱）都已包含在内。从 0.5.1 直接覆盖安装会保留数据并自动迁移到 schema v2。
 
 ### 重新构建
 
@@ -199,6 +217,7 @@ cd android
 
 ```bash
 npm run typecheck
+npm run test:sync
 ```
 
 ## 文档
@@ -207,6 +226,7 @@ npm run typecheck
 - 技术方案：[doc/tech-plan.md](doc/tech-plan.md)
 - 多设备同步方案：[doc/sync-tech-plan.md](doc/sync-tech-plan.md)
 - 同步服务端（P1 已跑通）：[server/README.md](server/README.md)
+- 代码开发准则：[AGENTS.md](AGENTS.md)
 
 ## 目录
 
@@ -215,6 +235,7 @@ src/
   app/        Expo Router 路由
   components/ UI 组件
   db/         SQLite / Drizzle / 迁移 / seed
+  sync/       HLC / outbox / 同步 payload
   lib/        常量与工具
   theme/      颜色、间距、字号
 server/       同步服务端（Spring Boot + MyBatis + MySQL）

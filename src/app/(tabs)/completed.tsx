@@ -42,6 +42,7 @@ import { useToastStore } from '@/stores/toast';
 import { useUndoStore } from '@/stores/undo';
 import { colors, layout, radius, spacing, typography } from '@/theme';
 
+/** 已完成页：分页列表、取消完成、批量删除与撤销入口。 */
 export default function CompletedScreen() {
   const router = useRouter();
   const filters = useFilterStore((state) => state.completed);
@@ -130,16 +131,17 @@ export default function CompletedScreen() {
     }
   };
 
+  /** 批量删除选中的已完成待办，并展示 5 秒撤销条。 */
   const handleDeleteSelected = async () => {
     if (selectedIds.length === 0) return;
 
     try {
-      const snapshots = await deleteTodos(selectedIds);
+      const deletedIds = await deleteTodos(selectedIds);
       cancelSelection();
       bump();
       undo.show({
-        message: `已删除 ${snapshots.length} 条待办`,
-        restore: () => restoreTodos(snapshots),
+        message: `已删除 ${deletedIds.length} 条待办`,
+        restore: () => restoreTodos(deletedIds),
       });
     } catch {
       toast.show({ message: '删除失败，请重试' });

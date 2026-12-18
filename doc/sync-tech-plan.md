@@ -2,8 +2,10 @@
 
 > 版本：v0.5（草案，待评审）  
 > 日期：2026-12-18  
-> 对应 App：v0.5.1  
-> 范围：账户体系 + 多设备数据同步 + 实时更新；本文只做设计，不改代码
+> 对应 App：v0.6.0  
+> 范围：账户体系 + 多设备数据同步 + 实时更新；本文是设计基线
+
+> **实施进度（2026-12-18）**：0.6.0 已落地「同步 P0 本地基座」——schema v2、HLC、outbox、软删除 / 垃圾箱、7 天本地清理；账户与同步尚未开启（登录入口仍隐藏）。详见根 README 的「同步 P0」小节。
 
 **版本变更**
 
@@ -504,12 +506,16 @@ create table sync_meta (
 );
 
 create table sync_outbox (
-  op_id text primary key,
+  seq integer primary key autoincrement,   -- 入队顺序；push 按 seq 升序
+  op_id text not null unique,              -- 服务端幂等键
   entity text not null,
   entity_id text not null,
   op text not null,
   base_revision integer not null,
   payload text not null,
+  content_hlc text not null,
+  completed_hlc text,
+  deleted_hlc text,
   delete_batch_id text,
   created_at integer not null,
   attempts integer not null default 0,
@@ -664,7 +670,8 @@ useDataVersion.getState().bump();
 ### 6.2 Push
 
 - 同一账户一个 SyncEngine，单飞；所有入口合并为一次 `sync()`。
-- 从 `sync_outbox` 按 `created_at, op_id` 取最多 50 条。
+- 从 `sync_outbox` 按 `seq` 升序取最多 50 条（保证「先建类型后建待办」「先删待办后删类型」等顺序）。
+- 客户端永久删除 / 过期清理会写 `op = purge`（含最后快照）。**服务端 P1 的 push 目前只接受 upsert / delete / restore，P4 需补 purge 处理**（校验 baseRevision → 先 todos 后 types、叶子类型在前删除 → 写 change log）；补上之前不要开启同步。
 - 调 `POST /sync/push`（body：`{ device_id, ops[] }`）；每批一个事务。
 - 结果：
   - `applied`：更新本地 revision / server 时间，删除 outbox，更新 shadow。
@@ -1260,7 +1267,7 @@ server/              # Spring Boot，结构见 10.5
 
 | 阶段 | 内容 | 估算（单人） |
 |---|---|---|
-| P0 本地基座 | schema v2、软删除/垃圾箱、batch、outbox、shadow、HLC、通知兼容 | 5–6 天 |
+| P0 本地基座（0.6.0 已完成） | schema v2、软删除/垃圾箱、batch、outbox、shadow、HLC、通知兼容 | 5–6 天 |
 | P1 后端与账户 | Spring Boot 工程、MySQL/Flyway、注册登录/JWT、push/changes/snapshot、账户库、登录 UI | 8–11 天 |
 | P2 同步核心 | 游标、幂等、重试、三方合并、删除/完成合并、冲突提示、全量重建 | 6–8 天 |
 | P3 实时与通知 | WebSocket、网络/前后台、多账户通知、设备列表 | 4–6 天 |
@@ -1421,18 +1428,19 @@ sequenceDiagram
 - [ ] `server/config`：MyBatis 驼峰映射、TypeHandler、`@MapperScan`
 - [ ] `server/ws`：Spring WebSocket Handler、鉴权、断线
 - [ ] `server/jobs`：7 天垃圾箱清理、purge 记录
-- [ ] `src/sync/clock.ts` HLC + 单元测试
+- [x] `src/sync/clock.ts` HLC + 单元测试
 - [ ] `src/sync/merge.ts` 三方合并（含删除 vs 完成）+ 测试
 - [ ] `src/sync/guest-import.ts` 游客合并导入（类型映射 + todo 上传 + 一次性标记）
-- [ ] `src/db/migrations.ts` v2：同步列/表、垃圾箱索引
+- [x] `src/db/migrations.ts` v2：同步列/表、垃圾箱索引
 - [ ] `src/db/client.ts` 账户库工厂 + 关闭/切换
 - [ ] `src/db/bootstrap.ts` 游客/账户启动策略 + 会话恢复
-- [ ] `src/db/*repository.ts` 软删除、batch、outbox、revision
+- [x] `src/db/*repository.ts` 软删除、batch、outbox、revision
 - [ ] `src/sync/engine.ts` push/pull/状态机/重试/全量
 - [ ] `src/sync/realtime.ts` WebSocket 订阅/重连
 - [ ] `src/stores/account.ts` + 登录/注册 UI
 - [ ] `src/stores/sync.ts` + 同步状态 UI
-- [ ] `src/app/trash.tsx` 垃圾箱列表/恢复/剩余天数
+- [x] `src/app/trash.tsx` 垃圾箱列表/恢复/剩余天数
+- [ ] `server/sync`：push 接受 `purge`（客户端永久删除 / 过期清理已入 outbox）
 - [ ] `NotificationBootstrap` 账户切换 + 重排
 - [ ] 设置页账户/设备分组
 - [ ] 双设备 e2e 脚本/测试

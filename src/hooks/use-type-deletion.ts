@@ -11,21 +11,23 @@ import { useFilterStore } from '@/stores/filters';
 import { useToastStore } from '@/stores/toast';
 import { useUndoStore } from '@/stores/undo';
 
+/** 删除类型子树（含二次确认与 5 秒撤销）的复用逻辑。 */
 export function useTypeDeletion() {
   const bump = useDataVersion((state) => state.bump);
   const undo = useUndoStore();
   const toast = useToastStore();
 
+  /** 执行子树软删除，清理相关筛选并展示撤销条。 */
   const performDelete = useCallback(
     async (typeId: string, typeName: string, onDeleted?: () => void) => {
       try {
         const info = await getTypeDeleteInfo(typeId);
-        const snapshot = await deleteTypeSubtree(typeId);
+        const { batchId, typeIds } = await deleteTypeSubtree(typeId);
 
         const filters = useFilterStore.getState();
         for (const tab of ['pending', 'completed'] as const) {
           const filter = filters[tab];
-          if (filter.typeId && snapshot.typeIds.includes(filter.typeId)) {
+          if (filter.typeId && typeIds.includes(filter.typeId)) {
             filters.update(tab, { typeId: null });
           }
         }
@@ -34,7 +36,7 @@ export function useTypeDeletion() {
         undo.show({
           message: `已删除「${typeName}」及 ${info.todoCount} 条待办`,
           restore: async () => {
-            const result = await restoreTypeSubtree(snapshot);
+            const result = await restoreTypeSubtree(batchId);
             if (result.renamed) {
               toast.show({ message: '类型已恢复，重名项已自动改名' });
             }
@@ -48,6 +50,7 @@ export function useTypeDeletion() {
     [bump, toast, undo]
   );
 
+  /** 先读取子树规模，二次确认后再调用 performDelete。 */
   const requestDelete = useCallback(
     (typeId: string, typeName: string, onDeleted?: () => void) => {
       getTypeDeleteInfo(typeId)

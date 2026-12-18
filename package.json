@@ -1,6 +1,6 @@
 {
   "name": "xiaochen-todo",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "小陈待办 - 本地待办事项 App",
   "main": "index.js",
   "dependencies": {
@@ -42,7 +42,8 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:sync": "node --test scripts/test-sync-core.mjs"
   },
   "private": true
 }

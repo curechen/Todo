@@ -22,7 +22,6 @@ export type {
   TodoFilters,
   TodoInput,
   TodoListItem,
-  TodoSnapshot,
 } from './todo-repository';
 export {
   createType,
@@ -41,7 +40,15 @@ export type {
   RestoreTypeResult,
   TypeDeleteInfo,
   TypeInput,
-  TypeSnapshot,
-  TypeSubtreeSnapshot,
+  TypeSubtreeDeleteResult,
 } from './type-repository';
+export {
+  clearTrash,
+  listTrashItems,
+  purgeExpiredTrash,
+  purgeTrashTodo,
+  purgeTrashTypeBatch,
+  TRASH_RETENTION_MS,
+} from './trash-repository';
+export type { TrashItem, TrashTodoItem, TrashTypeBatchItem } from './trash-repository';
 export * from './schema';

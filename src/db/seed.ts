@@ -1,5 +1,7 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 
+import { nextHlc } from '@/sync/clock';
+
 interface PresetType {
   id: string;
   parentId: string | null;
@@ -23,13 +25,25 @@ const DEFAULT_SETTINGS: Array<[string, string]> = [
   ['seeded', 'false'],
 ];
 
+/**
+ * 初始化游客库：写入默认设置和预置类型（仅第一次）。
+ * 新写入的预置行同时带上 HLC 和 revision，保证后续同步可用。
+ */
 export async function seedDatabase(database: SQLiteDatabase): Promise<void> {
   await database.withTransactionAsync(async () => {
+    const now = Date.now();
+    const hlc = await nextHlc();
+
     for (const [key, value] of DEFAULT_SETTINGS) {
       await database.runAsync(
-        'INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?);',
+        `INSERT OR IGNORE INTO settings
+           (key, value, updated_at, revision, content_hlc, updated_hlc, updated_by)
+         VALUES (?, ?, ?, 0, ?, ?, '');`,
         key,
-        value
+        value,
+        now,
+        hlc,
+        hlc
       );
     }
 
@@ -38,20 +52,21 @@ export async function seedDatabase(database: SQLiteDatabase): Promise<void> {
     );
     if (seeded?.value === 'true') return;
 
-    const now = Date.now();
-
     for (const preset of PRESET_TYPES) {
       await database.runAsync(
         `INSERT OR IGNORE INTO types
-           (id, parent_id, name, icon, sort_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?);`,
+           (id, parent_id, name, icon, sort_order, created_at, updated_at,
+            content_hlc, updated_hlc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
         preset.id,
         preset.parentId,
         preset.name,
         preset.icon,
         preset.sortOrder,
         now,
-        now
+        now,
+        hlc,
+        hlc
       );
     }
 

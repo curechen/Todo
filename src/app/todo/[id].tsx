@@ -39,6 +39,7 @@ import { colors, radius, spacing, typography } from '@/theme';
 
 type SourceTab = 'pending' | 'completed';
 
+/** 待办详情页：查看、编辑、删除待办。 */
 export default function TodoDetailScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -165,15 +166,16 @@ export default function TodoDetailScreen() {
     );
   };
 
+  /** 把当前待办移入垃圾箱，展示撤销条并返回上一页。 */
   const handleDelete = async () => {
     if (!id) return;
 
     try {
-      const snapshots = await deleteTodos([id]);
+      const deletedIds = await deleteTodos([id]);
       guard.bypass();
       useUndoStore.getState().show({
         message: '已删除 1 条待办',
-        restore: () => restoreTodos(snapshots),
+        restore: () => restoreTodos(deletedIds),
       });
       bump();
       router.back();

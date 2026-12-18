@@ -8,6 +8,13 @@ export const types = sqliteTable('types', {
   sortOrder: integer('sort_order').notNull(),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
+  deletedAt: integer('deleted_at'),
+  deleteBatchId: text('delete_batch_id'),
+  revision: integer('revision').notNull().default(0),
+  contentHlc: text('content_hlc').notNull().default(''),
+  deletedHlc: text('deleted_hlc'),
+  updatedHlc: text('updated_hlc').notNull().default(''),
+  updatedBy: text('updated_by').notNull().default(''),
 });
 
 export const todos = sqliteTable('todos', {
@@ -20,11 +27,24 @@ export const todos = sqliteTable('todos', {
   completedAt: integer('completed_at'),
   createdAt: integer('created_at').notNull(),
   updatedAt: integer('updated_at').notNull(),
+  deletedAt: integer('deleted_at'),
+  deleteBatchId: text('delete_batch_id'),
+  revision: integer('revision').notNull().default(0),
+  contentHlc: text('content_hlc').notNull().default(''),
+  completedHlc: text('completed_hlc'),
+  deletedHlc: text('deleted_hlc'),
+  updatedHlc: text('updated_hlc').notNull().default(''),
+  updatedBy: text('updated_by').notNull().default(''),
 });
 
 export const settings = sqliteTable('settings', {
   key: text('key').primaryKey(),
   value: text('value').notNull(),
+  updatedAt: integer('updated_at').notNull().default(0),
+  revision: integer('revision').notNull().default(0),
+  contentHlc: text('content_hlc').notNull().default(''),
+  updatedHlc: text('updated_hlc').notNull().default(''),
+  updatedBy: text('updated_by').notNull().default(''),
 });
 
 export type TypeRow = typeof types.$inferSelect;
